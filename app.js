@@ -870,7 +870,7 @@ function quickPage(){
  const visible=state.quickMatches.filter(x=>!x.hiddenAt);
  const active=visible.filter(x=>x.status==='ready'||x.status==='running').sort((a,b)=>(b.createdAtMs||0)-(a.createdAtMs||0));
  // A Quick Match timer can only be opened by selecting its own session ID.
- const selected=!state.quickCreate&&state.quickSessionId?active.find(x=>x.id===state.quickSessionId):null;
+ const selected=!state.quickCreate&&state.quickSessionId?visible.find(x=>x.id===state.quickSessionId):null;
  const items=quickHistoryMatches();
  return `<div class="page-head"><div><div class="label-up">QUICK MATCH / 30-MINUTE CLOCK</div><h1>Quick Match</h1><p>30 分鐘計時與直接記錄兩種模式，對戰結果會保存在目前戰團。</p></div><button class="btn btn-primary" data-action="quick-new">＋ 新對戰</button></div>
  ${state.players.length<2?`<section class="card"><div class="empty">請先建立個人牌組或邀請其他玩家加入對戰團。</div></section>`:state.quickPending?quickResultForm(null):state.quickCreate?quickSetupPage():selected?quickSessionPage(selected):`<section class="card"><div class="empty">正在同步已選取的計時對戰…</div><button class="btn btn-outline btn-full" data-action="quick-new">＋ 返回新對戰</button></section>`}

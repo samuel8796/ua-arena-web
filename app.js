@@ -822,7 +822,7 @@ function quickHistoryMatches(){
  const search=state.quickHistorySearch.trim().toLocaleLowerCase();
  const from=state.quickHistoryFrom?new Date(state.quickHistoryFrom).getTime():-Infinity;
  const to=state.quickHistoryTo?new Date(state.quickHistoryTo).getTime()+59999:Infinity;
- return state.quickMatches.filter(q=>!q.hiddenAt).filter(q=>{
+ return state.quickMatches.filter(q=>!q.hiddenAt&&['finished','cancelled'].includes(q.status)).filter(q=>{
    const when=Number(q.startedAtMs||q.createdAtMs||0);
    const text=[playerName(q.playerA),playerName(q.playerB),
      new Date(when||Date.now()).toLocaleString('zh-TW',{timeZone:'Asia/Taipei'})].join(' ').toLocaleLowerCase();
@@ -850,18 +850,36 @@ function refreshQuickHistoryResults(){
  const items=quickHistoryMatches();
  results.innerHTML=quickHistoryRows(items);
  const counter=document.getElementById('quick-history-count');
- if(counter)counter.textContent=`${items.length} / ${state.quickMatches.filter(q=>!q.hiddenAt).length} 場`;
+ if(counter)counter.textContent=`${items.length} / ${state.quickMatches.filter(q=>!q.hiddenAt&&['finished','cancelled'].includes(q.status)).length} 場`;
+}
+function quickActiveRows(active){
+ if(!active.length)return '<div class="empty">目前沒有等待開始或進行中的對戰。新建立的計時場次會出現在這裡。</div>';
+ return `<div class="quick-list quick-active-list">${active.map(q=>{
+   const status=q.status==='ready'?'待開始':q.pausedAtMs?'已暫停':quickClock(q).expired?'已超時':'進行中';
+   return `<div class="quick-list-entry">
+     <button type="button" class="quick-list-row ${state.quickSessionId===q.id&&!state.quickCreate?'selected':''}"
+       data-action="quick-select" data-id="${e(q.id)}" aria-label="查看 ${e(playerName(q.playerA))} 與 ${e(playerName(q.playerB))} 的計時場次">
+       <span class="quick-list-meta"><strong>${e(playerName(q.playerA))} vs ${e(playerName(q.playerB))}</strong>
+        <small>${e(new Date(q.startedAtMs||q.createdAtMs||Date.now()).toLocaleString('zh-TW',{timeZone:'Asia/Taipei',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit'}))} · 點擊查看計時</small></span>
+       <span class="tag">${status}</span>
+     </button>
+   </div>`;
+ }).join('')}</div>`;
 }
 function quickPage(){
  const visible=state.quickMatches.filter(x=>!x.hiddenAt);
  const active=visible.filter(x=>x.status==='ready'||x.status==='running').sort((a,b)=>(b.createdAtMs||0)-(a.createdAtMs||0));
- const selected=visible.find(x=>x.id===state.quickSessionId)||(!state.quickCreate?active[0]:null);
- if(selected&&!state.quickSessionId)state.quickSessionId=selected.id;
+ // A Quick Match timer can only be opened by selecting its own session ID.
+ const selected=!state.quickCreate&&state.quickSessionId?active.find(x=>x.id===state.quickSessionId):null;
  const items=quickHistoryMatches();
  return `<div class="page-head"><div><div class="label-up">QUICK MATCH / 30-MINUTE CLOCK</div><h1>Quick Match</h1><p>30 分鐘計時與直接記錄兩種模式，對戰結果會保存在目前戰團。</p></div><button class="btn btn-primary" data-action="quick-new">＋ 新對戰</button></div>
- ${state.players.length<2?`<section class="card"><div class="empty">請先建立個人牌組或邀請其他玩家加入對戰團。</div></section>`:state.quickPending?quickResultForm(null):state.quickCreate?quickSetupPage():selected?quickSessionPage(selected):quickSetupPage()}
- <section class="card quick-session-list"><div class="section-head"><h3>歷史對戰及計時場次</h3><span class="tag" id="quick-history-count">${items.length} / ${visible.length} 場</span></div>
- <p class="muted sm quick-history-hint">預設只顯示最新五場，可依玩家名稱或對戰日期時間搜尋。場次操作收在右側「⚙ 設定」，移除速配場次不會刪除已登錄的正式戰績。</p>
+ ${state.players.length<2?`<section class="card"><div class="empty">請先建立個人牌組或邀請其他玩家加入對戰團。</div></section>`:state.quickPending?quickResultForm(null):state.quickCreate?quickSetupPage():selected?quickSessionPage(selected):`<section class="card"><div class="empty">正在同步已選取的計時對戰…</div><button class="btn btn-outline btn-full" data-action="quick-new">＋ 返回新對戰</button></section>`}
+ <section class="card quick-session-list quick-active-section"><div class="section-head"><h3>⏱ 已開啟的計時對戰</h3><span class="tag">${active.length} 場</span></div>
+ <p class="muted sm quick-history-hint">此戰團正在進行或等待開始的場次都在下方。只有點選某場才會開啟對應計時器，不會自動顯示其他人的畫面。</p>
+ ${quickActiveRows(active)}
+ </section>
+ <section class="card quick-session-list"><div class="section-head"><h3>歷史對戰及計時場次</h3><span class="tag" id="quick-history-count">${items.length} / ${visible.filter(q=>['finished','cancelled'].includes(q.status)).length} 場</span></div>
+ <p class="muted sm quick-history-hint">已結束或取消的場次保留在這裡，預設只顯示最新五場；進行中的計時器請從上方列表選擇。移除場次不會刪除已登錄的正式戰績。</p>
  <div class="quick-history-filters">
    <label>搜尋玩家或時間<input type="search" id="quick-history-search" value="${e(state.quickHistorySearch)}" placeholder="輸入玩家名稱、日期或時間" autocomplete="off" aria-label="搜尋歷史計時場次"></label>
    <label>開始時間<input type="datetime-local" id="quick-history-from" value="${e(state.quickHistoryFrom)}"></label>
@@ -924,7 +942,9 @@ async function loadGroup(gid){
    state.decks=snapshot.decks;state.matches=snapshot.matches;
    state.quickMatches=snapshot.quickMatches||[];state.tournaments=snapshot.tournaments||[];
    // Don't erase active form input when unrelated documents change.
-   if(!state.busy&&!state.modal&&!state.quickResultOpen)scheduleRender();
+   const quickArrived=state.tab==='quick'&&!state.quickCreate&&state.quickSessionId
+    &&state.quickMatches.some(q=>q.id===state.quickSessionId);
+   if((!state.busy||quickArrived)&&!state.modal&&!state.quickResultOpen)scheduleRender();
  },error=>toast(readableError(error),true));
   render();
 }
@@ -1269,7 +1289,7 @@ async function handleAction(action,el){
      loadPlayerDecksSoon(m.playerA);loadPlayerDecksSoon(m.playerB);
      break;
    }case 'clear-match-filters':state.playerFilter='';state.matchFrom='';state.matchTo='';render();break;
-  case 'open-quick':state.tab='quick';state.modal=null;state.quickCreate=true;state.quickPending=null;state.quickResultOpen=false;ensureQuickDraft();render();loadPlayerDecksSoon(state.quickDraft.playerA);loadPlayerDecksSoon(state.quickDraft.playerB);break;
+  case 'open-quick':state.tab='quick';state.modal=null;state.quickCreate=true;state.quickSessionId='';state.quickPending=null;state.quickResultOpen=false;ensureQuickDraft();render();loadPlayerDecksSoon(state.quickDraft.playerA);loadPlayerDecksSoon(state.quickDraft.playerB);break;
   case 'quick-new':state.quickCreate=true;state.quickSessionId='';state.quickPending=null;state.quickResultOpen=false;ensureQuickDraft(true);render();loadPlayerDecksSoon(state.quickDraft.playerA);loadPlayerDecksSoon(state.quickDraft.playerB);break;
   case 'deck-combo-toggle':{
     const combo=el.closest('.deck-combo'),list=combo?.querySelector('.deck-combo-options');
@@ -1359,7 +1379,7 @@ app.addEventListener('click',event=>{
     return;
   }
   if(!event.target.closest('.deck-combo'))closeDeckCombos();
-  const tab=event.target.closest('[data-tab]');if(tab){state.tab=tab.dataset.tab;state.modal=null;if(state.tab==='quick' && !state.quickPending){const live=state.quickMatches.find(q=>q.status==='running'||q.status==='ready');if(live){state.quickSessionId=live.id;state.quickCreate=false;}else{state.quickCreate=true;ensureQuickDraft();}}
+  const tab=event.target.closest('[data-tab]');if(tab){state.tab=tab.dataset.tab;state.modal=null;if(state.tab==='quick'){state.quickCreate=true;state.quickSessionId='';state.quickPending=null;state.quickResultOpen=false;ensureQuickDraft();}
    if(state.tab==='profile'){
      if(!state.historyStarted){
        if(historyStartTimer){clearTimeout(historyStartTimer);historyStartTimer=null;}

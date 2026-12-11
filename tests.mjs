@@ -1035,7 +1035,7 @@ test('v2.6 超時計時仍可取消，暫停中的場次也能取消再從清單
  assert.ok(app.includes("case 'quick-resume'"));
  assert.ok(app.includes("case 'quick-remove'"));
  assert.ok(app.includes("if(['ready','running'].includes(session.status))await adapter.changeQuickMatch"));
- assert.ok(app.includes("const selected=visible.find("));
+ assert.ok(app.includes("const selected=!state.quickCreate&&state.quickSessionId?visible.find("));
  assert.ok(rules.includes("request.resource.data.pausedAtMs is int"));
  assert.ok(rules.includes("request.resource.data.totalPausedMs is int"));
  assert.ok(rules.includes("resource.data.createdBy] || groupOwner(gid)"));

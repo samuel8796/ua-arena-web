@@ -1224,3 +1224,15 @@ test('v2.9.3 計時與戰績編輯延遲取得對手牌組時不會清空表單�
  assert.ok(app.includes('historyStartTimer'));
  assert.ok(app.includes('clearTimeout(historyStartTimer)'));
 });
+
+test('Quick Match 預設新對戰，並以選取的 ID 顯示計時，避免多場互相切換',()=>{
+  const app=readFileSync(new URL('./app.js',import.meta.url),'utf8');
+  assert.ok(app.includes('function quickActiveRows(active)'));
+  assert.ok(app.includes('quick-active-section'));
+  assert.ok(app.includes("const selected=!state.quickCreate&&state.quickSessionId?active.find(x=>x.id===state.quickSessionId):null;"));
+  assert.ok(app.includes("if(state.tab==='quick'){state.quickCreate=true;state.quickSessionId='';state.quickPending=null;"));
+  assert.ok(app.includes("case 'quick-select':state.tab='quick';state.quickSessionId=el.dataset.id;"));
+  assert.ok(app.includes("['finished','cancelled'].includes(q.status)"));
+  assert.ok(!app.includes("active[0]:null"));
+  assert.ok(!app.includes("if(live){state.quickSessionId=live.id;state.quickCreate=false;}"));
+});

@@ -1229,7 +1229,7 @@ test('Quick Match 預設新對戰，並以選取的 ID 顯示計時，避免多�
   const app=readFileSync(new URL('./app.js',import.meta.url),'utf8');
   assert.ok(app.includes('function quickActiveRows(active)'));
   assert.ok(app.includes('quick-active-section'));
-  assert.ok(app.includes("const selected=!state.quickCreate&&state.quickSessionId?active.find(x=>x.id===state.quickSessionId):null;"));
+  assert.ok(app.includes("const selected=!state.quickCreate&&state.quickSessionId?visible.find(x=>x.id===state.quickSessionId):null;"));
   assert.ok(app.includes("if(state.tab==='quick'){state.quickCreate=true;state.quickSessionId='';state.quickPending=null;"));
   assert.ok(app.includes("case 'quick-select':state.tab='quick';state.quickSessionId=el.dataset.id;"));
   assert.ok(app.includes("['finished','cancelled'].includes(q.status)"));

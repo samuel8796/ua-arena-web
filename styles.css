@@ -1270,7 +1270,6 @@ body:has([data-modal]){overflow:hidden}
 .trend-guide span,.trend-tick{position:absolute;color:#9eacc2;font-size:11px;white-space:nowrap}
 .trend-guide span{right:calc(100% + 14px);transform:translateY(-50%)}
 .trend-tick{top:calc(100% + 14px)}
-#trend-plot i{position:absolute;width:10px;height:10px;background:var(--series);border:2px solid var(--panel);border-radius:50%;transform:translate(-50%,-50%);pointer-events:none}
 .trend-cursor{position:absolute;inset:0 auto 0 var(--cursor);border-left:1px dashed #b6cadb99}
 .trend-scrub{display:grid;grid-template-columns:36px minmax(0,1fr) 36px;align-items:center;gap:12px;padding:12px;border:1px solid var(--border);background:#101927;border-radius:13px}
 .trend-scrub button{display:grid;place-items:center;font-size:22px;color:#bed0e3;background:#1e2a3c;border-radius:9px;min-height:40px;border:none}
@@ -1338,4 +1337,84 @@ body:has([data-modal]){overflow:hidden}
 .match-deck-link{display:block;max-width:100%;text-align:inherit;padding:3px 0;background:none;border:0;color:var(--mint);text-decoration:underline;text-underline-offset:3px;overflow-wrap:anywhere}
 @media(max-width:540px){
  #trend-plot[data-interval=hour] .trend-tick + .trend-tick:not(:last-child){display:none}
+}
+
+/* Horizontal zoom keeps the guides, text and stroke weights fixed. */
+.trend-zoom,.daily-pages>div{display:flex;align-items:center;gap:6px;font-variant-numeric:tabular-nums}
+.trend-zoom{justify-content:flex-end;margin:10px 0 4px;font-size:12px;color:#b2c2d8}
+.trend-zoom span{margin-right:4px}
+.trend-zoom output,.daily-pages span{min-width:44px;text-align:center;color:var(--mint);font-weight:700}
+.trend-zoom button,.daily-pages button{display:grid;place-items:center;min-width:36px;min-height:36px;padding:0 8px;font-size:18px;line-height:1;border-radius:9px;color:#c7d8ec;border:1px solid #334158;background:#1d2a3d}
+.trend-zoom button:enabled:hover,.daily-pages button:enabled:hover{background:#223c43;color:var(--mint);border-color:var(--mint)}
+.trend-zoom [data-zoom=reset]{margin-left:4px;font-size:12px;padding:0 12px}
+#trend-plot{user-select:none;-webkit-user-select:none}
+#trend-plot[data-detailed=false] .trend-zoom-dots{display:none}
+#trend-plot[data-zoomed=true]{cursor:grab}
+#trend-plot[data-zoomed=true]:active{cursor:grabbing}
+#trend-plot svg{clip-path:inset(-5px);pointer-events:none}
+.trend-axis,.trend-cursor{pointer-events:none}
+#trend-help{line-height:1.7}
+
+/* Whole-group daily titles and the individual match-day breakdowns. */
+.daily-analysis{border-top:1px solid var(--border);margin-top:24px;padding-top:20px;font-variant-numeric:tabular-nums}
+.daily-head,.daily-pages{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.daily-head label{display:flex;align-items:center;gap:8px;margin:0;white-space:nowrap}
+.daily-head select{min-height:38px;padding:7px 9px;font-size:12px;border-radius:9px}
+.daily-highlight{display:flex;align-items:center;gap:14px;margin:16px 0 8px;padding:16px 18px;border-radius:13px;border:1px solid #5b4d37;background:linear-gradient(108deg,#332e29,#1b2432 85%);color:var(--gold)}
+.daily-badge{flex:none;width:42px;height:42px;display:grid;place-items:center;background:#f1c47518;border:1px solid #f1c47538;border-radius:50%}
+.daily-badge svg{width:24px;height:24px}
+.daily-highlight span{font-size:12px}
+.daily-highlight strong{display:block;color:#fff5dd;overflow-wrap:anywhere;font-size:19px;line-height:1.35;margin-top:3px}
+.daily-highlight b{margin-left:auto;white-space:nowrap;font-size:13px}
+.daily-highlight em{font-style:normal;font-size:28px;vertical-align:middle}
+.daily-summary{font-size:13px;color:#cad7e7;overflow-wrap:anywhere}
+#daily-results .table-wrap{max-height:390px}
+.daily-ranks{min-width:470px}
+.daily-ranks thead th{position:sticky;top:0;z-index:1}
+.daily-ranks thead th:first-child{z-index:2}
+.daily-ranks :is(td,th){text-align:right;white-space:nowrap;padding:12px 10px;border-bottom:1px solid var(--border)}
+.daily-ranks th{color:#a7b9cf}
+.daily-ranks th:first-child{text-align:left;position:sticky;left:0;white-space:normal;overflow-wrap:anywhere;max-width:165px}
+.daily-ranks tbody th{font-size:13px;color:var(--text);background:var(--panel)}
+.daily-ranks b{color:var(--gold);font-size:15px}
+.daily-ranks .daily-selected,.daily-ranks .daily-selected th{background:#1b3439;color:var(--mint)}
+.daily-pages{margin-top:24px}
+.daily-pages span{font-size:12px;color:#b7c6dc}
+.daily-pages+.hint{margin-bottom:10px}
+.daily-detail{border-top:1px solid var(--border);font-size:13px}
+.daily-detail summary,.daily-detail li{display:grid;gap:16px;align-items:center;padding:14px 10px}
+.daily-detail summary{grid-template-columns:minmax(150px,22%) minmax(0,1fr) auto 10px;cursor:pointer;list-style:none;color:#d5e1f1}
+.daily-detail summary::-webkit-details-marker{display:none}
+.daily-detail summary span,.daily-detail li div{overflow-wrap:anywhere}
+.daily-detail summary small{color:#a5b2c8}
+.daily-detail time small{margin-left:6px}
+.daily-detail summary b,.daily-detail .champion{color:var(--gold)}
+.daily-detail summary:after{content:"";width:6px;height:6px;border:solid #a7b9cf;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);justify-self:center}
+.daily-detail[open] summary:after{transform:rotate(225deg)}
+.daily-detail[open] summary,.daily-detail summary:hover{background:#1c2839;border-radius:8px}
+.daily-detail ul{list-style:none;padding:4px 10px 14px;margin:0}
+.daily-detail li{grid-template-columns:minmax(0,1fr) auto minmax(80px,24%) 60px;padding:9px 0}
+.daily-detail li small{margin-left:7px;padding:2px 5px;border-radius:5px;background:#344055;font-size:10px;white-space:nowrap}
+.daily-detail .champion small{background:#453b2d}
+.daily-detail li span{color:#b1bfd5;font-size:12px;white-space:nowrap}
+.daily-detail li i{height:5px;border-radius:4px;background:linear-gradient(90deg,var(--mint) var(--rate),#2b394e var(--rate))}
+.daily-detail .champion i{background:linear-gradient(90deg,var(--gold) var(--rate),#2b394e var(--rate))}
+.daily-detail li b{text-align:right}
+@media(max-width:740px){
+ .trend-zoom button,.daily-pages button{min-width:40px;min-height:40px}
+ .daily-highlight{padding:12px;gap:10px}
+ .daily-highlight strong{font-size:16px}
+ .daily-highlight em{font-size:23px}
+ .daily-badge{width:35px;height:35px}
+ .daily-ranks :is(td,th){padding:10px 7px}
+ .daily-ranks th:first-child{max-width:94px}
+ .daily-detail summary,.daily-detail li{font-size:12px;padding:11px 4px;gap:8px}
+ .daily-detail summary{grid-template-columns:78px minmax(0,1fr) auto 10px}
+ .daily-detail time small{display:block;margin:3px 0 0}
+ .daily-detail ul{padding:2px 0 10px}
+ .daily-detail li{grid-template-columns:minmax(0,1fr) auto 53px;row-gap:6px}
+ .daily-detail li i{grid-area:2/1/3/4;height:3px}
+ .daily-detail li small{display:inline-block;margin-left:4px}
+ .daily-head h3{font-size:16px}
+ .daily-head select{padding:7px 4px}
 }

@@ -374,3 +374,73 @@ export function battleTrends(matches,players,options={}){
   return {games:overall.games,timed:overall.timed,average:summary(overall).average,rows,series,
     periods:[...periods].map(([time,t])=>({time,games:t.games}))};
 }
+
+// Each Taipei day is a separate competition across the whole group. A chart's
+// player, deck, running totals and display window never narrow the opponents.
+export function dailyChampionships(matches,players,{from='',to='',minGames=1}={}){
+  const daily=battleTrends(matches,players,{from,to,interval:'day',metric:'rate',cumulative:false});
+  const dates=new Map(daily.periods.map(({time,games})=>[time,{time,games,entries:[],champions:[]}]));
+  const standings=new Map();
+  for(const {id,name,points} of daily.rows){
+    const row={id,name,days:points.length,qualified:0,titles:0,solo:0,shared:0};
+    standings.set(id,row);
+    for(const {time,wins,losses,games,rate} of points){
+      const qualified=games>=minGames;
+      if(qualified)row.qualified++;
+      dates.get(time).entries.push({id,name,wins,losses,games,rate,qualified,champion:false});
+    }
+  }
+  const days=[...dates.values()].reverse();
+  let sharedDays=0,awardedDays=0;
+  // Compare the fractions before rounding percentages for display.
+  const byRate=(a,b)=>b.wins*a.games-a.wins*b.games;
+  for(const {entries,champions} of days){
+    entries.sort((a,b)=>Number(b.qualified)-Number(a.qualified)||byRate(a,b)||b.games-a.games||a.name.localeCompare(b.name,'zh-Hant'));
+    for(const entry of entries){
+      if(!entry.qualified||!entry.wins)continue;
+      if(champions.length&&byRate(entry,champions[0])!==0)break;
+      entry.champion=true;
+      champions.push(entry);
+    }
+    if(!champions.length)continue;
+    awardedDays++;
+    if(champions.length>1)sharedDays++;
+    for(const {id} of champions){
+      const row=standings.get(id);
+      row.titles++;
+      if(champions.length>1)row.shared++;
+      else row.solo++;
+    }
+  }
+  const rows=[...standings.values()].sort((a,b)=>b.titles-a.titles||b.solo-a.solo||a.name.localeCompare(b.name,'zh-Hant'));
+  const leaders=rows.filter(r=>r.titles>0&&r.titles===rows[0].titles);
+  return {days,rows,leaders,awardedDays,sharedDays};
+}
+
+// The viewport clips the time axis only. Keep the original periods for the
+// cursor, including the data that contributed to earlier cumulative points.
+export const MAX_TREND_ZOOM=32;
+export function nearestTrendIndex(times,ms){
+  let lo=0,hi=times.length-1;
+  while(lo<hi){
+    const mid=Math.floor((lo+hi)/2);
+    if(ms<(times[mid]+times[mid+1])/2)hi=mid;
+    else lo=mid+1;
+  }
+  return times.length?lo:-1;
+}
+export function trendViewport(times,previous,zoom=1,anchor=.5,position=anchor){
+  if(!times.length)return null;
+  const min=times[0],max=times.at(-1);
+  if(!previous||zoom<=1||min===max)return {from:min,to:max,zoom:1,first:0,last:times.length-1};
+  zoom=Math.min(zoom,MAX_TREND_ZOOM);
+  const width=(max-min)/zoom;
+  const focus=previous.from+(previous.to-previous.from)*anchor;
+  const from=Math.max(min,Math.min(max-width,focus-width*position));
+  const to=Math.min(max,from+width);
+  let first=nearestTrendIndex(times,from),last=nearestTrendIndex(times,to);
+  if(times[first]<from)first++;
+  if(times[last]>to)last--;
+  // first > last is a gap. The two indices still locate the next/previous records.
+  return {from,to,zoom,first,last};
+}

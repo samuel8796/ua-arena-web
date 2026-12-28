@@ -464,7 +464,7 @@ test('v1.7.1 手機牌組圖片完整填滿容器、不留上下黑邊',()=>{
  assert.ok(css.includes('min-height:100%;'));
  assert.ok(css.includes('object-fit:cover;'));
  assert.ok(css.includes('height:clamp(132px,38vw,170px);'));
- assert.ok(html.includes('href="./styles.css?v=2.10.0"'));
+ assert.ok(html.includes('href="./styles.css?v=2.11.0"'));
 });
 
 import {avatarCropGeometry,avatarSourceCrop} from './avatar-crop-core.mjs';
@@ -508,8 +508,8 @@ test('v1.8 圓形預覽需確認才保存，取消不寫入，支援手機雙指
   assert.ok(ui.includes("document.body.style.overflow=previousOverflow"));
   assert.ok(ui.includes('URL.revokeObjectURL(url)'));
   assert.ok(css.includes('touch-action:none'));
-  assert.ok(html.includes('styles.css?v=2.10.0'));
-  assert.ok(html.includes('app.js?v=2.10.0'));
+  assert.ok(html.includes('styles.css?v=2.11.0'));
+  assert.ok(html.includes('app.js?v=2.11.0'));
   assert.ok(wf.includes('avatar-crop-ui.mjs avatar-crop-core.mjs'));
 });
 
@@ -1354,6 +1354,104 @@ test('對戰修改只開放指定欄位，計時紀錄不可寫入手動時長�
   assert.ok(rules.includes("hasOnly(['deckA','deckB','durationMs'])"));
   assert.equal(rules.match(/validDeckCorrection\(gid,request.resource.data,resource.data\)/g)?.length,3);
   assert.equal(rules.match(/validDuration\(request.resource.data\)/g)?.length,3);
+});
+
+// v2.11 – daily standings and chart navigation.
+import {dailyChampionships,nearestTrendIndex,trendViewport,MAX_TREND_ZOOM} from './core.mjs';
+
+test('每日分期各自計算，台北午夜換日，獨得與並列冠軍分開統計',()=>{
+  const result=dailyChampionships(seriesGames,people);
+  assert.deepEqual(result.days.map(d=>[taipeiDate(d.time),d.games,d.champions.map(r=>r.id)]),[
+    ['2026-12-12',1,['b']],['2026-12-11',2,['a','b']],['2026-12-10',1,['a']]
+  ]);
+  assert.equal(result.awardedDays,3);
+  assert.equal(result.sharedDays,1);
+  assert.deepEqual(result.leaders.map(r=>r.id),['a','b']);
+  for(const r of result.rows)assert.deepEqual([r.titles,r.solo,r.shared,r.days,r.qualified],[2,1,1,3,3]);
+  assert.deepEqual(result.days.map(d=>d.entries.find(r=>r.id==='a').rate),[0,50,100]);
+});
+test('選擇玩家、牌組、時間單位或圖表指標，冠軍仍依區間內全團每日戰績決定',()=>{
+  const result=dailyChampionships(seriesGames,people,{playerId:'a',deckId:'d4',interval:'month',metric:'total',
+    cumulative:true,from:'2026-12-11',to:'2026-12-12'});
+  assert.equal(result.days.length,2);
+  assert.deepEqual(result.leaders.map(r=>[r.id,r.titles]),[['b',2]]);
+  assert.equal(result.rows.find(r=>r.id==='a').titles,1);
+  assert.deepEqual(dailyChampionships(seriesGames,people,{from:'2026-12-13'}),{
+    days:[],leaders:[],rows:[],awardedDays:0,sharedDays:0
+  });
+});
+const dayGame=(winner,loser,day=14)=>played(`2026-12-${day}T18:30`,{winner,playerA:winner,playerB:loser});
+test('同名玩家以 ID 區分，1 勝 0 敗和 3 勝 0 敗並列，缺席日不補零',()=>{
+  const games=[dayGame('a','c'),...Array(3).fill(dayGame('b','c')),dayGame('b','c',18)];
+  const result=dailyChampionships(games,people.map(p=>({...p,nickname:'同名'})));
+  assert.equal(result.days.length,2);
+  assert.equal(result.days[0].entries.length,2);
+  assert.equal(result.days[1].champions.length,2);
+  assert.deepEqual(result.leaders.map(r=>r.id),['b']);
+  assert.deepEqual(result.rows.map(r=>[r.id,r.days,r.solo,r.shared]),[['b',2,1,1],['a',1,0,1],['c',2,0,0]]);
+});
+test('冠軍比較未四捨五入的勝率，兩人顯示相同的一位小數時仍可分勝負',()=>{
+  const games=[...Array(49).fill(dayGame('a','c')),...Array(50).fill(dayGame('b','c')),
+    dayGame('c','a'),dayGame('c','b')];
+  const {days:[day]}=dailyChampionships(games,people);
+  assert.equal(day.entries[0].rate.toFixed(1),day.entries[1].rate.toFixed(1));
+  assert.deepEqual(day.champions.map(r=>r.id),['b']);
+});
+test('場次門檻只影響奪冠資格，未達標者保留每日勝敗，零勝者不會單獨獲冠',()=>{
+  const games=[dayGame('a','b'),dayGame('b','c'),dayGame('a','c',15),dayGame('b','c',15)];
+  const result=dailyChampionships(games,people,{minGames:2});
+  assert.equal(result.awardedDays,1);
+  assert.equal(result.days[0].champions.length,0);
+  assert.deepEqual(result.days[1].champions.map(r=>[r.id,r.rate]),[['b',50]]);
+  assert.equal(result.days[1].entries[0].champion,true);
+  const below=result.days[1].entries.find(r=>r.id==='a');
+  assert.equal(below.qualified,false);
+  assert.equal(below.rate,100);
+  assert.deepEqual(result.rows.map(r=>[r.id,r.qualified,r.titles]),[['b',1,1],['a',0,0],['c',1,0]]);
+  assert.deepEqual(dailyChampionships(games,people,{minGames:3}).leaders,[]);
+});
+test('沒有對戰的日期、撤銷、錯誤勝者與同人對戰都不列入日榜，舊資料沿用建立時間',()=>{
+  const legacy={...matches[0],createdAt:{seconds:Date.parse('2026-12-01T16:00:00Z')/1000}};
+  const result=dailyChampionships([legacy,dayGame('b','b'),{...dayGame('a','b'),winner:'c'},
+    {...dayGame('a','c',20),status:'void'},matches[0]],people);
+  assert.deepEqual(result.days.map(r=>[taipeiDate(r.time),r.games]),[['2026-12-02',1]]);
+  assert.equal(result.leaders[0].id,'a');
+});
+
+test('縮放以游標為中心，平移或重設後不改變原始時間與累積數值',()=>{
+  const data=battleTrends(seriesGames,people,{playerId:'a'});
+  const points=data.rows[0].points,times=points.map(p=>p.time);
+  const all=trendViewport(times);
+  const middle=trendViewport(times,all,2,.5);
+  assert.deepEqual([middle.first,middle.last,middle.from,middle.to],[1,1,times[1]-43200000,times[1]+43200000]);
+  const left=trendViewport(times,middle,2,.25,.75);
+  assert.deepEqual([left.first,left.last,left.from,left.to],[0,1,times[0],times[1]]);
+  assert.deepEqual(trendViewport(times,left,1),all);
+  assert.deepEqual(points.map(p=>p.rate),[100,200/3,50]);
+});
+test('圖表平移不越界，最大倍率、單一時段與空資料都能處理',()=>{
+  const times=[0,10,20,30,100];
+  const all=trendViewport(times);
+  const zoom=trendViewport(times,all,500,1);
+  assert.equal(zoom.zoom,MAX_TREND_ZOOM);
+  assert.equal(zoom.to,100);
+  assert.equal(zoom.last,4);
+  assert.equal(trendViewport(times,zoom,2,0,1).to,100-100/MAX_TREND_ZOOM);
+  assert.deepEqual(trendViewport(times,zoom,.5),all);
+  assert.deepEqual(trendViewport([50],null,4),{from:50,to:50,zoom:1,first:0,last:0});
+  assert.equal(trendViewport([],null),null);
+  assert.equal(nearestTrendIndex([],1),-1);
+});
+test('雙指捏合可同時平移，不等距時間按實際長度定位，空檔可往前或往後找',()=>{
+  const times=[0,5,20,80,100],all=trendViewport(times);
+  const view=trendViewport(times,all,2,.4,.2);
+  assert.deepEqual(view,{from:30,to:80,zoom:2,first:3,last:3});
+  const gap=trendViewport(times,all,4,.5);
+  assert.deepEqual([gap.first,gap.last],[3,2]);
+  assert.equal(nearestTrendIndex(times,48),2);
+  assert.equal(nearestTrendIndex(times,51),3);
+  assert.equal(trendViewport(times,view,2,0,1).from,0);
+  assert.equal(trendViewport(times,view,2,1,0).to,100);
 });
 
 // Exercise the persisted result and its linked session/bracket in an isolated demo store.

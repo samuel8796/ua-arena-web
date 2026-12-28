@@ -1,5 +1,5 @@
 import { createQuickMatch, changeQuickMatch, quickMatchResult } from './quick-core.mjs?v=2.6';
-import { personalGroupId, personalGroupName, parsePlayedAt } from './core.mjs?v=2.9.3';
+import { personalGroupId, personalGroupName, parsePlayedAt } from './core.mjs?v=2.10.0';
 import { addTournamentEntrant, addTournamentGuest, removeTournamentEntrant, startTournament, recordTournamentWinner, publicTournamentSnapshot, deserializeTournamentRounds } from './tournament-core.mjs?v=2.1';
 const K='ua-arena-demo-v1-1';
 const SAMPLE_IMAGE='';
@@ -15,8 +15,8 @@ function seed(){
     {id:'d3',ownerUid:'friend-2',createdBy:'demo-user',name:'紅色炭治郎',color:'RED',imageData:SAMPLE_IMAGE,active:true},
     {id:'d4',ownerUid:'friend-3',createdBy:'demo-user',name:'藍色咒術迴戰',color:'BLUE',imageData:SAMPLE_IMAGE,active:true}],
   matches:[
-    {id:'m1',playerA:'demo-user',playerB:'friend-1',deckA:'d1',deckB:'d2',winner:'demo-user',recordedBy:'demo-user',status:'active',createdAt:Date.now()-3600000},
-    {id:'m2',playerA:'friend-2',playerB:'demo-user',deckA:'d3',deckB:'d1',winner:'friend-2',recordedBy:'demo-user',status:'active',createdAt:Date.now()-86400000},
+    {id:'m1',playerA:'demo-user',playerB:'friend-1',deckA:'d1',deckB:'d2',winner:'demo-user',firstPlayer:'friend-1',durationMs:1132000,recordedBy:'demo-user',status:'active',createdAt:Date.now()-3600000},
+    {id:'m2',playerA:'friend-2',playerB:'demo-user',deckA:'d3',deckB:'d1',winner:'friend-2',firstPlayer:'demo-user',durationMs:1445000,recordedBy:'demo-user',status:'active',createdAt:Date.now()-86400000},
     {id:'m3',playerA:'friend-1',playerB:'friend-3',deckA:'d2',deckB:'d4',winner:'friend-1',recordedBy:'demo-user',status:'active',createdAt:Date.now()-172800000},
     {id:'m4',playerA:'demo-user',playerB:'friend-3',deckA:'d1',deckB:'d4',winner:'demo-user',recordedBy:'demo-user',status:'active',createdAt:Date.now()-259200000},
     {id:'m5',playerA:'friend-2',playerB:'friend-1',deckA:'d3',deckB:'d2',winner:'friend-2',recordedBy:'demo-user',status:'active',createdAt:Date.now()-345600000}]
@@ -46,6 +46,10 @@ export const demoAdapter={
     const publish=()=>cb(Object.fromEntries(groupIds.map(gid=>[gid,(data.matches||[]).filter(m=>(m.groupId||'demo')===gid&&(m.playerA===uid||m.playerB===uid))])));
     publish();listeners.add(publish);return ()=>listeners.delete(publish);
   },
+  async getOpponentLabels(gid,uid,deckId){
+    const d=data.decks.find(d=>d.id===deckId&&d.ownerUid===uid);
+    return {playerName:data.members.find(p=>p.id===uid)?.nickname,deckName:d?.name,color:d?.color};
+  },
   async getPlayerCard(uid){return (data.playerCards||{})[uid]||null;},
   async savePlayerCard(uid,card){data.playerCards||={};data.profile||={};data.profile.cardCoverSourceData=card.coverSourceData||'';const {coverSourceData:_privateSource,...publicCard}=card;data.playerCards[uid]={...publicCard,updatedAt:Date.now()};save();},
 
@@ -66,7 +70,7 @@ export const demoAdapter={
   async createGroup(uid,nickname,title){const id=`demo-${Date.now().toString(36)}`;data.groups[id]={id,name:title,createdBy:uid};data.members.push({id:uid,uid,nickname,role:'owner'});save();return id;},
   async joinGroup(uid,nickname,gid){if(!data.groups[gid])throw new Error('沒有這個示範群組');save();return gid;},
   subscribe(gid,cb){
-    const send=()=>cb({members:gid===personalGroupId(demoUser.uid)?data.members.filter(m=>m.id===demoUser.uid):data.members,
+    const send=()=>cb({coreReady:true,members:gid===personalGroupId(demoUser.uid)?data.members.filter(m=>m.id===demoUser.uid):data.members,
       decks:gid===personalGroupId(demoUser.uid)?data.decks.filter(d=>d.ownerUid===demoUser.uid):data.decks,
       matches:(data.matches||[]).filter(m=>gid===personalGroupId(demoUser.uid)?m.groupId===gid:!m.groupId || m.groupId===gid),
       quickMatches:(data.quickMatches||[]).filter(q=>gid===personalGroupId(demoUser.uid)?q.groupId===gid:!q.groupId||q.groupId===gid),
@@ -85,13 +89,27 @@ export const demoAdapter={
     Object.assign(before,payload,{isBackfill:before.isBackfill===true||m.isBackfill===true});
     if(!m.firstPlayer)delete before.firstPlayer;
     if(!m.guestDeck)delete before.guestDeck;
+    if(m.durationMs==null)delete before.durationMs;
     save();
   },
-  async updateTimedMatch(gid,id,winner,note){
+  async updateTimedMatch(gid,id,m){
     const before=(data.matches||[]).find(x=>x.id===id&&(!x.groupId||x.groupId===gid));
     if(!before||before.status!=='active'||!before.quickMatchId||before.tournamentId||
-        ![before.playerA,before.playerB].includes(winner))throw new Error('不可編輯此對戰。');
-    before.winner=winner;before.note=String(note||'').trim().slice(0,200);save();
+        before.playerA!==m.playerA||before.playerB!==m.playerB||
+        ![before.playerA,before.playerB].includes(m.winner))throw new Error('不可編輯此對戰。');
+    Object.assign(before,{deckA:m.deckA,deckB:m.deckB,winner:m.winner,note:(m.note||'').trim().slice(0,200)});
+    if(m.guestDeck)before.guestDeck={...m.guestDeck};
+    save();
+  },
+  async updateTournamentDecks(gid,id,m){
+    const before=data.matches.find(x=>x.id===id&&x.groupId===gid);
+    if(before?.status!=='active'||!before.tournamentId||before.recordedBy!==demoUser.uid||
+        before.playerA!==m.playerA||before.playerB!==m.playerB||
+        !data.tournaments.some(t=>t.id===before.tournamentId&&t.createdBy===demoUser.uid))
+      throw new Error('此賽事戰績不可編輯。');
+    before.deckA=m.deckA;before.deckB=m.deckB;
+    if(m.durationMs!=null)before.durationMs=m.durationMs;else delete before.durationMs;
+    save();
   },
   async voidMatch(gid,id){data.matches.find(x=>x.id===id).status='void';save();},
   async createQuickMatch(gid,uid,payload){const id=`q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2,7)}`;
@@ -107,6 +125,7 @@ export const demoAdapter={
     const next=changeQuickMatch(before,'finish',{uid,matchId,now:Date.now()});
     data.quickMatches[idx]={...next,id};
     data.matches.unshift({id:matchId,groupId:gid,playerA:before.playerA,playerB:before.playerB,deckA:before.deckA,deckB:before.deckB,
+      ...(before.firstPlayer?{firstPlayer:before.firstPlayer}:{}),
       ...(before.guestDeck?{guestDeck:before.guestDeck}:{}),
       winner,note,recordedBy:uid,status:'active',createdAt:Date.now(),playedAt:before.startedAtMs||before.createdAtMs,quickMatchId:id,timing:quickMatchResult(next,next.finishedAtMs)});
     save();},
@@ -152,6 +171,8 @@ export const demoAdapter={
     const next=recordTournamentWinner(t,payload.round,payload.match,payload.winner,idMatch);
     const playedAt=parsePlayedAt(payload.playedAt).getTime();
     data.matches.unshift({id:idMatch,groupId:gid,playerA:side.a,playerB:side.b,
+      ...(payload.durationMs!=null?{durationMs:payload.durationMs}:{}),
+      ...(payload.firstPlayer?{firstPlayer:payload.firstPlayer}:{}),
       deckA:payload.deckA,deckB:payload.deckB,winner:payload.winner,isBackfill:payload.isBackfill===true,note:String(payload.note||''),
       playedAt,createdAt:Date.now(),recordedBy:uid,status:'active',
       tournamentId:id,tournamentRound:payload.round,tournamentMatch:payload.match,tournamentTitle:t.title});

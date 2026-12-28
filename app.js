@@ -2,8 +2,8 @@ import { firebaseConfig, aiSettings } from './firebase-config.js';
 import {chooseAvatarCrop} from './avatar-crop-ui.mjs?v=2.4';
 import {chooseWideCrop} from './wide-crop-ui.mjs?v=2.4';
 import {prepareImageSource} from './image-source.mjs?v=2.4';
-import { COLORS, colorOf, safeText as e, shortId, formatDate, assertMatch, computeStats, aggregatePersonalStats, aggregateDeckWinRates, filterMatches, filteredMatchStats, matchTimeMs, matchDateValue, parsePlayedAt, sideRecordStats, deckDetailStats, topDecksByWinRate, sortDeckLibrary, playerWinStreak, streakTier, resolvePlayerDeckSelection, GUEST_PLAYER_ID, GUEST_DECK_ID, guestPlayer, personalGroupId, isGuestMatch, guestDeckLabel } from './core.mjs?v=2.9.3';
-import { demoAdapter } from './demo-adapter.js?v=2.9.3';
+import { COLORS, colorOf, safeText as e, shortId, formatDate, assertMatch, computeStats, aggregatePersonalStats, aggregateDeckWinRates, filterMatches, filteredMatchStats, matchDurationMs, manualDuration, dayStartMs, taipeiDate, trendDeckKey, battleTrends, matchTimeMs, matchDateValue, parsePlayedAt, sideRecordStats, deckDetailStats, topDecksByWinRate, sortDeckLibrary, playerWinStreak, streakTier, resolvePlayerDeckSelection, GUEST_PLAYER_ID, GUEST_DECK_ID, guestPlayer, personalGroupId, isGuestMatch, guestDeckLabel } from './core.mjs?v=2.10.0';
+import { demoAdapter } from './demo-adapter.js?v=2.10.0';
 import { QUICK_MATCH_LIMIT_MS, quickClock, mmss } from './quick-core.mjs?v=2.6';
 import { progressionFromMatches, levelFromExperience, highestStreakAcrossGroups, unlockedStreakFrames, validFrameChoice, levelFrameFor, LEVEL_FRAME_THRESHOLDS, STREAK_FRAME_TIERS } from './progression.mjs?v=2.8.1';
 import { deserializeTournamentRounds, tournamentPodium, tournamentPlacement, tournamentMedals, publicTournamentSnapshot, swissStandings, swissRoundLimit, isTournamentGuest } from './tournament-core.mjs?v=2.1';
@@ -15,13 +15,14 @@ const app=$('#app');
 const configured=Boolean(firebaseConfig.apiKey && firebaseConfig.projectId && firebaseConfig.appId);
 const params=new URLSearchParams(location.search);
 let adapter=null, unsub=()=>{}, historyUnsub=()=>{}, personalTournamentUnsub=()=>{}, tournamentRequestUnsub=()=>{}, toastTimer;
-const state={user:null,profile:{},personalHistory:{},historyReady:false,personalTournaments:{},tournamentHistoryReady:false,tournamentHistoryRequested:false,historyStarted:false,myCard:null,playerCard:null,groupDetails:{},tournaments:[],tournamentRequests:[],myTournamentRequest:false,tournamentId:'',publicTournament:null,publicWatchError:'',groupId:'',groupIds:[],group:null,players:[],decks:[],matches:[],tab:'overview',modal:null,draft:{},filter:'ALL',deckSort:'rate',playerFilter:'',matchFrom:'',matchTo:'',inviteId:params.get('join')||'',authMode:'login',preview:false,rulesReply:'',rulesQuestion:'',rulesEdition:'繁體中文版',busy:false,quickMatches:[],quickSessionId:'',quickCreate:true,quickDraft:{},quickPending:null,quickResultOpen:false,quickHistorySearch:'',quickHistoryFrom:'',quickHistoryTo:'',quickHistoryLimit:5,rewardQueue:[],progressSyncing:false};
+const defaultTrend=()=>({metric:'rate',interval:'day',cumulative:true,playerId:'',deckId:'',from:'',to:''});
+const state={trend:defaultTrend(),durationFilter:'',modalStack:[],user:null,profile:{},personalHistory:{},historyReady:false,personalTournaments:{},tournamentHistoryReady:false,tournamentHistoryRequested:false,historyStarted:false,myCard:null,playerCard:null,groupDetails:{},tournaments:[],tournamentRequests:[],myTournamentRequest:false,tournamentId:'',publicTournament:null,publicWatchError:'',groupId:'',groupIds:[],group:null,players:[],decks:[],matches:[],tab:'overview',modal:null,draft:{},filter:'ALL',deckSort:'rate',playerFilter:'',matchFrom:'',matchTo:'',inviteId:params.get('join')||'',authMode:'login',preview:false,rulesReply:'',rulesQuestion:'',rulesEdition:'繁體中文版',busy:false,quickMatches:[],quickSessionId:'',quickCreate:true,quickDraft:{},quickPending:null,quickResultOpen:false,quickHistorySearch:'',quickHistoryFrom:'',quickHistoryTo:'',quickHistoryLimit:5,rewardQueue:[],progressSyncing:false};
 const player=id=>state.players.find(x=>x.id===id);
 const playerName=id=>player(id)?.nickname||'未知玩家';
 const deck=id=>state.decks.find(x=>x.id===id);
 const deckName=id=>deck(id)?.name||'已封存牌組';
 const battleDeckName=(m,side)=>guestDeckLabel(m,side)||deckName(m[side==='A'?'deckA':'deckB']);
-const icon={overview:'◈',matches:'⚔',decks:'▤',players:'♟',rules:'✦',quick:'⏱',tournaments:'🏆',groups:'⇄',profile:'◉',more:'☰'};
+const icon={overview:'◈',matches:'⚔',trends:'↗',decks:'▤',players:'♟',rules:'✦',quick:'⏱',tournaments:'🏆',groups:'⇄',profile:'◉',more:'☰'};
 const pathIcon=(i)=>icon[i]||'◈';
 // Cache statistics by source identity; avoid recalculating them for every avatar.
 let groupStatsMemo={players:null,decks:null,matches:null,value:null};
@@ -44,24 +45,27 @@ function scheduleRender(){
  renderScheduled=true;
  requestAnimationFrame(()=>{renderScheduled=false;if(state.user)render()});
 }
+const inMatchForm=()=>['match','match-edit','match-edit-timed','match-edit-tournament'].includes(state.modal);
 async function requestPlayerDecks(uid){
  if(!uid||uid===GUEST_PLAYER_ID||isTournamentGuest(uid)||uid===state.user?.uid||!state.groupId||
     typeof adapter?.loadPlayerDecks!=='function')return;
  const gid=state.groupId;
  await adapter.loadPlayerDecks(gid,uid);
  if(gid!==state.groupId)return;
- if(['match','match-edit'].includes(state.modal)){
+ if(state.quickResultOpen||(state.modal&&!['match-detail','player','tournament-match'].includes(state.modal)&&!inMatchForm()))return;
+ if(inMatchForm()){
    const d=state.draft;
    // Preserve edits made while an opponent's deck library was loading.
-   const form=document.querySelector('form[data-form="new-match"],form[data-form="edit-match"]');
+   const form=document.querySelector('[data-modal] form');
    if(form){
      d.playedAt=form.querySelector('[name="playedAt"]')?.value||d.playedAt;
      d.note=form.querySelector('[name="note"]')?.value??d.note;
      d.firstPlayer=form.querySelector('[name="firstPlayer"]')?.value??d.firstPlayer;
    }
-   if(d.playerA===uid&&!d.deckA)d.deckA=pickDeck(uid);
-   if(d.playerB===uid&&!d.deckB)d.deckB=pickDeck(uid);
- }else if(state.tab==='quick'&&state.quickCreate){
+   for(const side of ['A','B']){
+     if(d['player'+side]===uid&&!d['deck'+side]&&d['query'+side]===undefined)d['deck'+side]=pickDeck(uid);
+   }
+ }else if(state.tab==='quick'&&state.quickCreate&&!state.modal){
    const d=state.quickDraft;
    if(d.playerA===uid&&!d.deckA)d.deckA=pickDeck(uid);
    if(d.playerB===uid&&!d.deckB)d.deckB=pickDeck(uid);
@@ -207,10 +211,10 @@ function setupPage(){
   const names=state.groupIds.map(id=>`<option value="${e(id)}">${e(state.groupDetails[id]||id)}</option>`).join('');
   app.innerHTML=`<div class="auth-screen"><section class="auth-side"><div class="logo" style="margin:0;padding:0"><span class="logo-icon">UA</span> UA <span class="arena">ARENA</span></div><h1>一起記錄<br><span>每場勝負。</span></h1><p>建立專屬的朋友對戰團，或使用朋友傳來的邀請代碼加入，一起累積戰績。</p></section><section class="auth-panel"><div class="auth-form"><div class="label-up">YOUR PLAY GROUP</div><h2 style="margin-top:14px">建立或加入對戰團</h2><p>帳號：${e(state.user?.email||'展示使用者')}</p>${state.groupIds.length?`<div class="field"><label>切換現有群組</label><select id="group-select"><option value="">請選擇群組</option>${names}</select></div><button class="btn btn-ghost btn-full" data-action="select-existing-group">進入現有群組</button><div class="divider"></div>`:''}<form data-form="create-group"><div class="field"><label>你的暱稱</label><input name="nickname" required maxlength="24" value="${escapeAttr(state.user?.displayName||'')}" placeholder="其他人會看到這個名字" /></div><div class="field"><label>群組名稱</label><input name="name" required minlength="2" maxlength="40" placeholder="例如：週五 UA 對戰團" /></div><button class="btn btn-primary btn-full" type="submit">建立我的對戰團 →</button></form><div class="divider"></div><form data-form="join-group"><div class="field"><label>朋友分享的群組代碼</label><input name="code" required value="${e(state.inviteId)}" placeholder="貼上邀請代碼" /></div><div class="field"><label>你的玩家暱稱</label><input name="nickname" required maxlength="24" value="${escapeAttr(state.user?.displayName||'')}" placeholder="例如：Samuel" /></div><button class="btn btn-ghost btn-full" type="submit">加入朋友的對戰團</button></form><button class="btn btn-ghost btn-full" style="margin-top:16px" data-action="logout">登出</button></div></section></div>`;
 }
-const menu=[['overview','總覽'],['quick','Quick Match'],['matches','戰績紀錄'],['decks','我的牌組'],['players','玩家排行'],['tournaments','錦標賽'],['groups','我的對戰團'],['profile','個人資料'],['rules','規則 AI']];
+const menu=[['overview','總覽'],['quick','Quick Match'],['matches','戰績紀錄'],['trends','戰績趨勢'],['decks','我的牌組'],['players','玩家排行'],['tournaments','錦標賽'],['groups','我的對戰團'],['profile','個人資料'],['rules','規則 AI']];
 const mobileMenu=['overview','quick','tournaments','matches','decks'];
 function shell(content){
-  app.innerHTML=`<div class="shell"><aside class="sidebar"><div class="logo"><span class="logo-icon">UA</span><span>UA <span class="arena">ARENA</span></span></div><div class="nav-group">MAIN MENU</div>${menu.map(([id,title])=>`<button class="nav ${state.tab===id?'active':''}" data-tab="${id}"><span class="ico">${pathIcon(id)}</span>${title}</button>`).join('')}<div class="sidebar-bottom"><button class="nav" data-action="share-invite"><span class="ico">↗</span>邀請朋友</button><button class="nav" data-tab="groups"><span class="ico">⇄</span>切換群組</button><button class="nav" data-tab="profile"><span class="ico">◉</span>個人資料</button><button class="nav" data-action="logout"><span class="ico">⇥</span>登出</button><button class="profile profile-button" data-tab="profile" aria-label="查看個人資料">${playerAvatar(state.user?.uid)}<div class="who"><b>${e(userLabel())}</b><small>${e(state.user?.email||'本機展示模式')}</small></div></button></div></aside><main class="main"><div class="topbar"><div class="mobile-head">UA <span>ARENA</span></div><div class="top-label"><span class="label-up">YOUR BATTLESPACE</span></div><div class="top-actions"><button class="group-pill" data-tab="groups">⌘ ${e(state.group?.name||'對戰團')} ▾</button>${adapter?.mode==='demo'?'<span class="tag">DEMO</span>':''}<button class="circle-action" data-action="share-invite" title="分享群組連結">↗</button></div></div>${adapter?.mode==='demo'?'<div class="setup-banner" style="margin-top:16px">展示模式：資料只保存在此瀏覽器。如需多人登入共用，請依 README 連接 Firebase。</div>':''}<div class="page">${content}<div class="copyright">UA ARENA · Community battle tracker · 非 BANDAI 官方網站</div></div></main><nav class="mobile-nav">${mobileMenu.map(id=>`<button data-tab="${id}" class="${state.tab===id?'active':''}"><span class="icon">${pathIcon(id)}</span>${({overview:'總覽',quick:'速配',tournaments:'賽事',matches:'戰績',decks:'牌組'})[id]}</button>`).join('')}<button data-action="more-menu" class="${['profile','groups','players','rules'].includes(state.tab)?'active':''}"><span class="icon">☰</span>更多</button></nav></div>${renderModal()}${rewardModal()}`;
+  app.innerHTML=`<div class="shell"><aside class="sidebar"><div class="logo"><span class="logo-icon">UA</span><span>UA <span class="arena">ARENA</span></span></div><div class="nav-group">MAIN MENU</div>${menu.map(([id,title])=>`<button class="nav ${state.tab===id?'active':''}" data-tab="${id}"><span class="ico">${pathIcon(id)}</span>${title}</button>`).join('')}<div class="sidebar-bottom"><button class="nav" data-action="share-invite"><span class="ico">↗</span>邀請朋友</button><button class="nav" data-tab="groups"><span class="ico">⇄</span>切換群組</button><button class="nav" data-tab="profile"><span class="ico">◉</span>個人資料</button><button class="nav" data-action="logout"><span class="ico">⇥</span>登出</button><button class="profile profile-button" data-tab="profile" aria-label="查看個人資料">${playerAvatar(state.user?.uid)}<div class="who"><b>${e(userLabel())}</b><small>${e(state.user?.email||'本機展示模式')}</small></div></button></div></aside><main class="main"><div class="topbar"><div class="mobile-head">UA <span>ARENA</span></div><div class="top-label"><span class="label-up">YOUR BATTLESPACE</span></div><div class="top-actions"><button class="group-pill" data-tab="groups">⌘ ${e(state.group?.name||'對戰團')} ▾</button>${adapter?.mode==='demo'?'<span class="tag">DEMO</span>':''}<button class="circle-action" data-action="share-invite" title="分享群組連結">↗</button></div></div>${adapter?.mode==='demo'?'<div class="setup-banner" style="margin-top:16px">展示模式：資料只保存在此瀏覽器。如需多人登入共用，請依 README 連接 Firebase。</div>':''}<div class="page">${content}<div class="copyright">UA ARENA · Community battle tracker · 非 BANDAI 官方網站</div></div></main><nav class="mobile-nav">${mobileMenu.map(id=>`<button data-tab="${id}" class="${state.tab===id?'active':''}"><span class="icon">${pathIcon(id)}</span>${({overview:'總覽',quick:'速配',tournaments:'賽事',matches:'戰績',decks:'牌組'})[id]}</button>`).join('')}<button data-action="more-menu" class="${['profile','groups','players','rules','trends'].includes(state.tab)?'active':''}"><span class="icon">☰</span>更多</button></nav></div>${renderModal()}${rewardModal()}`;
 }
 function overviewPage(){
   const s=getStats(),me=s.players.find(x=>x.id===state.user?.uid)||{games:0,wins:0,rate:0,favorite:null};
@@ -225,37 +229,238 @@ function matchDateLabel(m){const ms=matchTimeMs(m);return ms?new Date(ms).toLoca
 function personalDeckStats(){return aggregateDeckWinRates(state.user?.uid||'',state.personalHistory,state.decks)}
 function deckRateInGroup(uid,deckId){return getStats().players.find(p=>p.id===uid)?.deckStats.find(x=>x.id===deckId)||{games:0,wins:0,losses:0,rate:0}}
 
+function durationBadge(m){
+ const ms=matchDurationMs(m);
+ return `<span class="duration-badge ${ms===null?'unknown':''}">◷ ${ms===null?'時長未記錄':mmss(ms)}</span>`;
+}
+function durationFields(d={}){
+ return `<fieldset class="duration-fields field-full">
+  <legend>對戰時長（選填）</legend>
+  <label><input type="number" inputmode="numeric" min="0" max="1440" name="durationMinutes" value="${e(d.durationMinutes??'')}" placeholder="0">分</label>
+  <label><input type="number" inputmode="numeric" min="0" max="59" name="durationSeconds" value="${e(d.durationSeconds??'')}" placeholder="00">秒</label>
+ </fieldset>`;
+}
+const durationOptions=[['','全部時長'],['short','未滿 10 分鐘'],['medium','10 至未滿 20 分鐘'],['long','20 至未滿 30 分鐘'],['overtime','30 分鐘以上'],['known','已記錄時長'],['unknown','時長未記錄']];
+function optionsFor(entries,current){
+ return entries.map(([key,label])=>`<option value="${e(key)}" ${key===current?'selected':''}>${e(label)}</option>`).join('');
+}
 function recentList(matches){
  if(!matches.length)return `<div class="empty"><span class="empty-icon">⚔</span><h3>還沒有對戰紀錄</h3><p>先記錄第一場，讓戰績開始累積。</p><button class="btn btn-primary btn-sm" data-action="new-match">登錄第一場</button></div>`;
- return matches.map(m=>`<button type="button" class="match-row match-preview" data-action="match-detail" data-id="${e(m.id)}"><div class="match-icon">⚔</div><div class="match-pair"><strong>${e(playerName(m.playerA))} <span class="muted">vs</span> ${e(playerName(m.playerB))}</strong><small>${e(matchDateLabel(m))} · 點擊查看完整資訊</small></div><span class="win-badge">🏆 ${e(playerName(m.winner))}</span></button>`).join('');
+ return matches.map(m=>`<button type="button" class="match-row match-preview" data-action="match-detail" data-id="${e(m.id)}"><div class="match-icon">⚔</div><div class="match-pair"><strong>${e(playerName(m.playerA))} <span class="muted">vs</span> ${e(playerName(m.playerB))}</strong><small>${e(matchDateLabel(m))} ${durationBadge(m)}</small></div><span class="win-badge">🏆 ${e(playerName(m.winner))}</span></button>`).join('');
 }
 function leaderRows(players){if(!players.length)return `<div class="empty">尚無玩家</div>`;return players.map((p,i)=>`<button class="leaderboard-item" style="width:100%;border-left:0;border-right:0;border-top:0;background:transparent;color:inherit;text-align:left" data-action="player-detail" data-id="${e(p.id)}"><span class="rank">${String(i+1).padStart(2,'0')}</span>${playerAvatar(p.id,'avatar-small')}<span class="name">${e(p.nickname)} <small>· ${n(p.games)} 場</small></span><span class="pct">${p.wins} 勝</span></button>`).join('')}
+// Battle trends share the history filters' time zone and record eligibility.
+const trendMetrics=[['rate','勝率'],['games','出賽場次'],['wins','勝場'],['average','平均時長'],['total','全團總場次']];
+const trendIntervals=[['hour','每小時'],['day','每日'],['week','每週'],['month','每月']];
+const trendPalette=['#82efc3','#b99bff','#f6c46e','#70b3ff','#ff8b9d','#73dce4','#f2a368','#c4df78'];
+const trendColor=i=>trendPalette[i]||`hsl(${Math.round((i*137.5)%360)} 78% 73%)`;
+const trendRate=value=>value==null?'—':`${Number(value.toFixed(1))}%`;
+const trendValue=(value,metric)=>metric==='rate'?trendRate(value):metric==='average'?mmss(Math.round(value/1000)*1000):n(value)+' 場';
+const trendChange=v=>v==null?'—':`${v>0?'+':''}${v}`;
+let activeChart=null;
+function periodLabel(ms,interval,short=false){
+ const date=taipeiDate(ms).replaceAll('-','/');
+ const label=short?date.slice(5):date;
+ if(interval==='month')return date.slice(0,7);
+ if(interval==='hour')return `${label} ${new Date(ms+8*3600000).toISOString().slice(11,13)}:00`;
+ return interval==='week'&&!short?label+' 起':label;
+}
+function trendDeckOptions(uid){
+ const choices=new Map();
+ if(!uid)return [];
+ for(const d of state.decks){
+   if(d.ownerUid===uid)choices.set(d.id,`${d.name} · ${colorOf(d.color).name}${d.active===false?'（已封存）':''}`);
+ }
+ for(const m of state.matches){
+   if(m.status!=='active'||![m.playerA,m.playerB].includes(uid))continue;
+   const key=trendDeckKey(m,uid);
+   if(!key||choices.has(key))continue;
+   choices.set(key,uid===GUEST_PLAYER_ID?guestDeckLabel(m,m.playerA===uid?'A':'B'):'牌組 · '+shortId(key));
+ }
+ return [...choices].sort((a,b)=>a[1].localeCompare(b[1],'zh-Hant'));
+}
+function chooseTrendPlayer(uid){
+ const t=state.trend;
+ t.playerId=uid;t.deckId='';
+ if(uid&&t.metric==='total')t.metric='games';
+ render();
+ if(uid)loadPlayerDecksSoon(uid);
+}
+function trendToolbar(t){
+ const select=(key,label,values,disabled=false)=>`<label>${label}
+   <select data-trend="${key}" ${disabled?'disabled':''}>${optionsFor(values,t[key])}</select></label>`;
+ return `<div class="trend-controls">
+  ${select('playerId','玩家',[['','全部玩家'],...state.players.map(p=>[p.id,p.nickname])])}
+  ${select('deckId','使用牌組',[['',t.playerId?'全部牌組':'先選玩家'],...trendDeckOptions(t.playerId)],!t.playerId)}
+  ${select('metric','指標',trendMetrics)}
+  ${select('interval','時間單位',trendIntervals)}
+  <label>開始日期<input type="date" data-trend="from" value="${e(t.from)}"></label>
+  <label>結束日期<input type="date" data-trend="to" value="${e(t.to)}"></label>
+ </div>`;
+}
+function trendAnalysis(data,t){
+ const me=t.playerId?data.rows[0]:null;
+ const stats=me?
+   [['出賽場次',n(me.games)],['勝 / 敗',`${me.wins} / ${me.losses}`],['勝率',trendRate(me.rate)]]:
+   [['對戰場次',n(data.games)],['出賽玩家',n(data.rows.length)],['有對戰的時段',n(data.periods.length)]];
+ stats.push(['平均時長',data.timed?trendValue(data.average,'average'):'—']);
+ const highest=data.periods.reduce((best,b)=>b.games>best.games?b:best);
+ const leadersCount=data.periods.filter(p=>p.games===highest.games).length;
+ const averageSample=data.timed?`時長取自 ${data.timed} 場`:'沒有時長紀錄';
+ let summary;
+ if(me){
+   const delta=me.change;
+   const recent=me.recent.slice(-5);
+   summary=`近 ${recent.length} 場拿下 ${recent.reduce((sum,win)=>sum+win,0)} 勝`;
+   if(delta!=null)summary+=delta===0?'，勝率與前 5 場相同':`，勝率比前 5 場${delta>0?'提高':'降低'} ${Math.abs(delta)} 個百分點`;
+   else summary+='，累積 10 場後可比較前後 5 場勝率';
+ }else{
+   const leaders=data.rows.filter(r=>r.games===data.rows[0].games);
+   const who=leaders.length===data.rows.length?'所有玩家':leaders.slice(0,2).map(r=>e(r.name)).join('、')+(leaders.length>2?` 等 ${leaders.length} 人`:'');
+   summary=`${who}${leaders.length===1?'出賽最多':leaders.length===data.rows.length?'各出賽':'並列最多，各出賽'} ${leaders[0].games} 場`;
+ }
+ const peak=leadersCount===data.periods.length?'':leadersCount>1?
+   `有 ${leadersCount} 個時段並列最多，各打了 ${highest.games} 場。`:
+   `${periodLabel(highest.time,t.interval)} 的場次最多，共 ${highest.games} 場。`;
+ return `<section class="trend-analysis card"><h3>區間分析</h3><div class="trend-numbers">
+  ${stats.map(([label,value])=>`<div><span>${label}</span><strong>${value}</strong></div>`).join('')}
+  </div><p>${summary}。${peak}${averageSample}。</p>
+  <div class="table-wrap"><table class="trend-table">
+   <thead><tr><th>玩家</th><th>勝 / 敗</th><th>勝率</th><th>先攻勝率</th><th>後攻勝率</th><th>平均時長</th><th>近況變化</th></tr></thead>
+   <tbody>${data.rows.map((r,i)=>`<tr>
+    <th scope="row"><button type="button" data-action="trend-player" data-id="${e(r.id)}" style="--series:${trendColor(i)}">${e(r.name)}</button></th>
+    <td>${r.wins} / ${r.losses}</td><td><b>${trendRate(r.rate)}</b></td>
+    ${['first','second'].map(role=>`<td>${r[role]?trendRate(r[role+'Wins']*100/r[role])+` <small>· ${r[role]} 場</small>`:'—'}</td>`).join('')}
+    <td>${r.timed?trendValue(r.average,'average')+` <small>· ${r.timed} 場</small>`:'—'}</td>
+    <td class="${r.change>0?'won':r.change<0?'lost':''}">${trendChange(r.change)}</td>
+   </tr>`).join('')}</tbody>
+  </table></div><p class="hint">近況變化為最近 5 場與前 5 場的勝率差，單位為百分點。破折號代表資料不足。先後攻和時長各自只計入有記錄的場次。</p>
+ </section>`;
+}
+function chartReadout(chart,index){
+ const {times,byTime,metric,interval}=chart;
+ const time=times[index];
+ const items=byTime.get(time);
+ return `<strong>${periodLabel(time,interval)}</strong><div>${items.map(({name,color,point})=>`<span style="--series:${color}">
+  ${e(name)} <b>${trendValue(point.value,metric)}</b>${metric==='rate'?`（${point.wins} 勝 ${point.losses} 敗）`:metric==='average'?`（${point.timed} 場）`:''}</span>`).join('')}</div>`;
+}
+function selectChartIndex(plot,index){
+ const chart=activeChart;
+ if(!chart)return;
+ index=Math.max(0,Math.min(chart.times.length-1,index));
+ if(index===chart.index)return;
+ chart.index=index;
+ plot.style.setProperty('--cursor',chart.x(chart.times[index])+'%');
+ const view=$('#trend-readout');
+ view.innerHTML=chartReadout(chart,index);
+ plot.setAttribute('aria-valuenow',index);
+ plot.setAttribute('aria-valuetext',view.textContent.trim());
+}
+function trendChart(data,t){
+ const {metric,interval}=t;
+ const byTime=new Map();
+ let max=0;
+ const lines=[];
+ data.series.forEach((series,i)=>{
+   const color=trendColor(i);
+   if(!series.points.length)return;
+   lines.push({...series,color});
+   for(const point of series.points){
+     if(!byTime.has(point.time))byTime.set(point.time,[]);
+     byTime.get(point.time).push({point,color,name:series.name});
+     max=Math.max(max,point.value);
+   }
+ });
+ if(!lines.length)return '<div class="empty">這段期間沒有記錄對戰時長。請換個指標，或在戰績詳情補上時長。</div>';
+ const times=[...byTime.keys()].sort((a,b)=>a-b);
+ const first=times[0],last=times.at(-1);
+ const x=ms=>last===first?50:(ms-first)*100/(last-first);
+ const unit=metric==='average'?(max<120000?1000:60000):1;
+ const step=metric==='rate'?25:Math.max(1,Math.ceil(max/(unit*4)))*unit;
+ const y=value=>100-25*value/step;
+ const chart=activeChart={times,byTime,x,metric,interval,index:times.length-1};
+ const guides=Array.from({length:5},(_,i)=>{
+   const value=i*step,label=metric==='rate'?value+'%':metric==='average'?mmss(value):n(value);
+   return `<div class="trend-guide" style="bottom:${25*i}%"><span>${label}</span></div>`;
+ }).join('');
+ const ticks=times.filter((v,i)=>!i||i===times.length-1);
+ if(times.length>2){
+   const middle=times.reduce((best,p)=>Math.abs(x(p)-50)<Math.abs(x(best)-50)?p:best);
+   if(x(middle)>30&&x(middle)<70)ticks.splice(1,0,middle);
+ }
+ const sameYear=taipeiDate(first).slice(0,4)===taipeiDate(last).slice(0,4);
+ const axis=ticks.map(time=>`<span class="trend-tick" style="left:${x(time)}%;transform:translateX(-${x(time)}%)">${periodLabel(time,interval,sameYear)}</span>`).join('');
+ const paths=lines.map(({color,points})=>{
+   const path=points.map((p,i)=>`${i?'L':'M'}${(x(p.time)*10).toFixed(2)},${(y(p.value)*2.4).toFixed(2)}`).join('');
+   const area=lines.length===1&&points.length>1?`<path d="${path} L1000 240 L0 240 Z" fill="url(#trend-fill)"/>`:'';
+   return `${area}<path d="${path}" vector-effect="non-scaling-stroke" fill="none" stroke="${color}" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.6"/>`;
+ }).join('');
+ const dots=lines.map(({color,points})=>(points.length>45||data.games>300?points.slice(-1):points).map(p=>
+   `<i style="--series:${color};left:${x(p.time)}%;top:${y(p.value)}%"></i>`).join('')).join('');
+ const legend=lines.map(line=>line.id&& !t.playerId?`<button type="button" data-action="trend-player" data-id="${e(line.id)}" style="--series:${line.color}">${e(line.name)}</button>`:
+   `<span style="--series:${line.color}">${e(line.name)}</span>`).join('');
+ return `<div class="trend-legend">${legend}${t.playerId?'<button class="trend-all" data-action="trend-player" data-id="">顯示全部玩家</button>':''}</div>
+  <div id="trend-plot" data-interval="${interval}" role="slider" aria-label="選擇對戰時段" tabindex="0" aria-valuemin="0" aria-valuemax="${times.length-1}" aria-valuenow="${chart.index}" aria-valuetext="${periodLabel(last,interval)}" aria-describedby="trend-readout" style="--cursor:${x(last)}%">
+   ${guides}
+   <svg preserveAspectRatio="none" viewBox="0 0 1000 240" aria-hidden="true">
+    <defs><linearGradient id="trend-fill" x1="0" y1="0" x2="0" y2="1"><stop stop-color="${lines[0].color}" stop-opacity=".24"/><stop offset="1" stop-color="${lines[0].color}" stop-opacity="0"/></linearGradient></defs>
+    ${paths}
+   </svg>
+   <div class="trend-cursor"></div>${dots}${axis}
+  </div>
+  <div class="trend-scrub">
+   <button type="button" data-action="trend-step" data-step="-1" aria-label="上一個時段">‹</button>
+   <div id="trend-readout">${chartReadout(chart,chart.index)}</div>
+   <button type="button" data-action="trend-step" data-step="1" aria-label="下一個時段">›</button>
+  </div>
+  <p class="hint">${times.length===1?'目前只有一個時段，改用更細的時間單位可查看更多變化。':'點選圖表或使用左右鍵查看各時段數值。'}${t.cumulative?'從所選區間起累計。':'各時段分開計算。'}只標示有資料的時段。${interval==='week'?'每週從週一開始。':''}</p>`;
+}
+function trendsPage(){
+ const t=state.trend;
+ activeChart=null;
+ const data=battleTrends(state.matches,state.players,t);
+ const error=t.from&&t.to&&t.from>t.to?'開始日期不能晚於結束日期。':'這個區間還沒有對戰紀錄，試試其他日期或牌組。';
+ const ranges=[['7','近 7 天'],['30','近 30 天'],['90','近 90 天'],['','全部時間']];
+ const metric=trendMetrics.find(([key])=>key===t.metric)[1];
+ return `<div class="page-head trend-head"><div><div class="label-up">BATTLE TRENDS</div><h1>戰績趨勢</h1>
+   <p>${e(state.group?.name)} · 依實際對戰時間統計，採台北時間。</p></div>
+   <div class="trend-range">${ranges.map(([days,label])=>`<button data-action="trend-range" data-days="${days}" aria-pressed="${days?t.from===taipeiDate(Date.now()-(Number(days)-1)*86400000)&&t.to===taipeiDate(Date.now()):!t.from&&!t.to}">${label}</button>`).join('')}</div>
+  </div>
+  <section class="card trend-card">${trendToolbar(t)}
+   <div class="trend-title"><h3>${t.cumulative?'累積':'分期'}${metric}</h3>
+    <div class="trend-range"><button data-action="trend-mode" data-mode="cumulative" aria-pressed="${t.cumulative}">累積</button><button data-action="trend-mode" data-mode="period" aria-pressed="${!t.cumulative}">分期</button></div>
+   </div>
+   ${data.games?trendChart(data,t):`<div class="empty">${error}</div>`}
+  </section>${data.games?trendAnalysis(data,t):''}`;
+}
+
 function matchesPage(){
- const all=filterMatches(state.matches,{playerId:state.playerFilter,from:state.matchFrom,to:state.matchTo});
+ const all=filterMatches(state.matches,{playerId:state.playerFilter,from:state.matchFrom,to:state.matchTo,duration:state.durationFilter});
  const stats=filteredMatchStats(all,state.playerFilter);
  const summary=state.playerFilter
    ? `<span><b>${stats.games}</b> 場</span><span><b>${stats.wins}</b> 勝</span><span><b>${stats.losses}</b> 敗</span><span><b>${stats.rate}%</b> 勝率</span>`
    : `<span><b>${stats.games}</b> 場有效</span><span><b>${stats.uniquePlayers}</b> 位玩家</span><span><b>${stats.voided}</b> 場已撤銷</span>`;
  const rateTags=!state.playerFilter?computeStats(state.players,state.decks,all).players.filter(p=>p.games>0).sort((a,b)=>b.games-a.games).slice(0,10).map(p=>`<span class="person-rate">${e(p.nickname)} <b>${p.rate}%</b> 勝率</span>`).join(''):'';
  // Tournament outcomes remain separate from ordinary matches and deck win rates.
- const start=state.matchFrom?new Date(state.matchFrom+'T00:00:00').getTime():-Infinity;
- const end=state.matchTo?new Date(state.matchTo+'T23:59:59.999').getTime():Infinity;
- const tournamentRows=state.tournaments.filter(t=>t.status==='completed'
+ const start=state.matchFrom?dayStartMs(state.matchFrom):-Infinity;
+ const end=state.matchTo?dayStartMs(state.matchTo)+86400000-1:Infinity;
+ const tournamentRows=state.durationFilter?'':state.tournaments.filter(t=>t.status==='completed'
    && (!state.playerFilter||t.participants?.some(p=>p.uid===state.playerFilter))
    && tournamentCompletedTime(t)>=start && tournamentCompletedTime(t)<=end)
    .sort((a,b)=>tournamentCompletedTime(b)-tournamentCompletedTime(a))
    .map(t=>tournamentResultCard(t,state.groupId)).join('');
  const tournamentMatchRows=all.filter(m=>!!m.tournamentId).map(m=>`<article class="history-item tournament-battle-item">
-   <div class="history-main"><span class="history-date">🏆 ${e(m.tournamentTitle||'錦標賽')} · 第 ${(m.tournamentRound||0)+1} 輪第 ${(m.tournamentMatch||0)+1} 場 · ${e(matchDateLabel(m))}</span>
+   <div class="history-main"><span class="history-date">🏆 ${e(m.tournamentTitle||'錦標賽')} · 第 ${(m.tournamentRound||0)+1} 輪第 ${(m.tournamentMatch||0)+1} 場 · ${e(matchDateLabel(m))} ${durationBadge(m)}</span>
    <strong>${e(playerName(m.playerA))} <span class="muted">vs</span> ${e(playerName(m.playerB))}</strong>
    <small>🏆 ${e(playerName(m.winner))} 勝</small></div>
    <button class="btn btn-outline btn-sm" data-action="match-detail" data-id="${e(m.id)}">對戰詳情</button></article>`).join('');
  const rows=all.filter(m=>!m.tournamentId).map(m=>`<article class="history-item ${m.status==='void'?'is-void':''}">
-   <div class="history-main"><span class="history-date">${e(matchDateLabel(m))}</span><strong>${e(playerName(m.playerA))} <span class="muted">vs</span> ${e(playerName(m.playerB))}</strong><small>${m.status==='void'?'已撤銷':`🏆 ${e(playerName(m.winner))} 勝`}</small></div>
+   <div class="history-main"><span class="history-date">${e(matchDateLabel(m))} ${durationBadge(m)}</span><strong>${e(playerName(m.playerA))} <span class="muted">vs</span> ${e(playerName(m.playerB))}</strong><small>${m.status==='void'?'已撤銷':`🏆 ${e(playerName(m.winner))} 勝`}</small></div>
    <button class="btn btn-outline btn-sm" type="button" data-action="match-detail" data-id="${e(m.id)}">查看詳情</button></article>`).join('');
- return `<div class="page-head"><div><div class="label-up">MATCH HISTORY / BATTLE LOG</div><h1>對戰紀錄</h1><p>按玩家及對戰日期篩選；詳細牌組、計時與備註集中在單場詳情。</p></div><button class="btn btn-primary" data-action="new-match">＋ 新增戰績</button></div>
+ return `<div class="page-head"><div><div class="label-up">MATCH HISTORY / BATTLE LOG</div><h1>對戰紀錄</h1><p>依玩家、日期和對戰時長查詢。時長以分、秒顯示。</p></div><div class="history-actions"><button class="btn btn-outline" data-tab="trends">↗ 戰績趨勢</button><button class="btn btn-primary" data-action="new-match">＋ 新增戰績</button></div></div>
  <section class="card history-filter"><div class="history-filters">
    <label>玩家<select id="match-filter"><option value="">全部玩家</option>${state.players.map(p=>`<option value="${e(p.id)}" ${state.playerFilter===p.id?'selected':''}>${e(p.nickname)}</option>`).join('')}</select></label>
+   <label>對戰時長<select id="match-duration">${optionsFor(durationOptions,state.durationFilter)}</select></label>
    <label>開始日期<input type="date" id="match-from" value="${e(state.matchFrom)}"></label>
    <label>結束日期<input type="date" id="match-to" value="${e(state.matchTo)}"></label>
    <button class="btn btn-ghost btn-sm" data-action="clear-match-filters">清除篩選</button>
@@ -268,24 +473,32 @@ function matchesPage(){
   ${tournamentRows?`<div class="divider"></div><h3>已完賽排名</h3><div class="tournament-results-list">${tournamentRows}</div>`:''}
  </section>`;
 }
+function matchDeckLink(m,side){
+ const label=battleDeckName(m,side),deckId=m['deck'+side];
+ const id=deckId===GUEST_DECK_ID&&m.guestDeck?`${deckId}:${m.guestDeck.name}:${m.guestDeck.color}`:deckId;
+ if(!deck(id)&&deckId!==GUEST_DECK_ID)return `<span class="detail-side-deck">${e(label)}</span>`;
+ return `<button type="button" class="detail-side-deck match-deck-link" data-action="deck-detail" data-id="${e(id)}">${e(label)} ↗</button>`;
+}
 function matchDetailBody(){
  const m=state.matches.find(x=>x.id===state.draft.id);
  if(!m)return '<div class="empty">找不到這場紀錄。</div>';
  const q=m.quickMatchId?state.quickMatches.find(x=>x.id===m.quickMatchId):null;
+ const host=m.tournamentId&&m.status==='active'&&m.recordedBy===state.user?.uid&&
+   state.tournaments.some(t=>t.id===m.tournamentId&&t.createdBy===state.user?.uid);
  const allowed=!m.tournamentId&&m.status==='active'&&(m.recordedBy===state.user?.uid||m.playerA===state.user?.uid||m.playerB===state.user?.uid||isOwner());
  const turns=q?.turns||[];
  const firstKnown=[m.playerA,m.playerB].includes(m.firstPlayer);
  return `<div class="match-detail-header"><span class="tag">${m.status==='void'?'已撤銷':m.tournamentId?'🏆 錦標賽對戰':'有效對戰'}</span><strong>🏆 ${e(playerName(m.winner))} 勝</strong>
-  ${allowed?`<div class="match-detail-settings">
+  ${allowed||host?`<div class="match-detail-settings">
     <button type="button" class="btn btn-ghost btn-sm" data-action="match-settings" aria-expanded="${!!state.draft.settingsOpen}">⚙ 設定</button>
     ${state.draft.settingsOpen?`<div class="match-setting-menu">
-       ${(!!m.quickMatchId||m.recordedBy===state.user?.uid||isOwner())?`<button type="button" class="btn btn-outline btn-sm" data-action="match-edit" data-id="${e(m.id)}">✎ 編輯戰績</button>`:''}
-       <button type="button" class="btn btn-danger btn-sm" data-action="void-match" data-id="${e(m.id)}">移除戰績（撤銷）</button>
+       ${(!!m.quickMatchId||m.recordedBy===state.user?.uid||isOwner())?`<button type="button" class="btn btn-outline btn-sm" data-action="match-edit" data-id="${e(m.id)}">✎ ${host?'編輯牌組與時長':'編輯戰績'}</button>`:''}
+       ${allowed?`<button type="button" class="btn btn-danger btn-sm" data-action="void-match" data-id="${e(m.id)}">移除戰績（撤銷）</button>`:''}
      </div>`:''}
    </div>`:''}</div>
- <div class="detail-participants"><div class="detail-side">${battleDeckArtwork(m,'A')}<div class="detail-side-info"><div class="detail-side-user">${playerAvatar(m.playerA,'avatar-match')}<strong>${e(playerName(m.playerA))}</strong></div><span class="detail-side-deck">${e(battleDeckName(m,'A'))}</span>${firstKnown?`<span class="turn-position">${m.firstPlayer===m.playerA?'⚔ 先攻':'🛡 後攻'}</span>`:''}<span class="detail-side-result">${m.winner===m.playerA?'🏆 本場勝利':'本場敗北'}</span></div></div><b>VS</b><div class="detail-side">${battleDeckArtwork(m,'B')}<div class="detail-side-info"><div class="detail-side-user">${playerAvatar(m.playerB,'avatar-match')}<strong>${e(playerName(m.playerB))}</strong></div><span class="detail-side-deck">${e(battleDeckName(m,'B'))}</span>${firstKnown?`<span class="turn-position">${m.firstPlayer===m.playerB?'⚔ 先攻':'🛡 後攻'}</span>`:''}<span class="detail-side-result">${m.winner===m.playerB?'🏆 本場勝利':'本場敗北'}</span></div></div></div>
+ <div class="detail-participants"><div class="detail-side">${battleDeckArtwork(m,'A')}<div class="detail-side-info"><div class="detail-side-user">${playerAvatar(m.playerA,'avatar-match')}<strong>${e(playerName(m.playerA))}</strong></div>${matchDeckLink(m,'A')}${firstKnown?`<span class="turn-position">${m.firstPlayer===m.playerA?'⚔ 先攻':'🛡 後攻'}</span>`:''}<span class="detail-side-result">${m.winner===m.playerA?'🏆 本場勝利':'本場敗北'}</span></div></div><b>VS</b><div class="detail-side">${battleDeckArtwork(m,'B')}<div class="detail-side-info"><div class="detail-side-user">${playerAvatar(m.playerB,'avatar-match')}<strong>${e(playerName(m.playerB))}</strong></div>${matchDeckLink(m,'B')}${firstKnown?`<span class="turn-position">${m.firstPlayer===m.playerB?'⚔ 先攻':'🛡 後攻'}</span>`:''}<span class="detail-side-result">${m.winner===m.playerB?'🏆 本場勝利':'本場敗北'}</span></div></div></div>
  ${m.tournamentId?`<button type="button" class="btn btn-outline btn-full" data-action="tournament-detail" data-group="${e(state.groupId)}" data-id="${e(m.tournamentId)}" style="margin-top:15px">🏆 ${e(m.tournamentTitle||'錦標賽')} · 查看賽事詳情</button>`:''}
-  <div class="detail-facts"><div><span>實際對戰時間</span><b>${e(matchDateLabel(m))}</b></div><div><span>登錄時間</span><b>${e(formatDate(m.createdAt))}</b></div><div><span>登錄人</span><b>${e(playerName(m.recordedBy))}</b></div><div><span>備註</span><b>${e(m.note||'無')}</b></div></div>
+  <div class="detail-facts"><div><span>對戰時長</span><b>${durationBadge(m)}</b></div><div><span>實際對戰時間</span><b>${e(matchDateLabel(m))}</b></div><div><span>登錄時間</span><b>${e(formatDate(m.createdAt))}</b></div><div><span>登錄人</span><b>${e(playerName(m.recordedBy))}</b></div><div><span>備註</span><b>${e(m.note||'無')}</b></div></div>
  ${m.timing?.enabled?`<div class="detail-timing"><h3>⏱ 30 分鐘計時紀錄</h3><div class="history-stats"><span><b>${mmss(m.timing.playerAMs)}</b> ${e(playerName(m.playerA))}</span><span><b>${mmss(m.timing.playerBMs)}</b> ${e(playerName(m.playerB))}</span><span><b>${mmss(m.timing.unattributedMs)}</b> 間隔</span></div>
  ${turns.length?`<div class="table-wrap"><table class="table"><thead><tr><th>回合</th><th>玩家</th><th>時間</th></tr></thead><tbody>${turns.map((t,i)=>`<tr><td>${i+1}</td><td>${e(playerName(t.playerId))}</td><td>${mmss(t.durationMs)}</td></tr>`).join('')}</tbody></table></div>`:'<p class="muted sm">沒有保存逐回合明細。</p>'}</div>`:''}
  `;
@@ -328,9 +541,17 @@ function guestDefault(){return {name:'',color:'OTHER'}};
 function deckInputFor(playerId,side,chosen,guestDeck,quick=false){
  if(playerId===GUEST_PLAYER_ID)return `<div class="field"><label>訪客玩家使用牌組</label><input name="guestDeckName" maxlength="42" required value="${e(guestDeck?.name||'')}" placeholder="例如：紫色魯夫（本場限定）"/><div class="hint">此牌組僅記錄在這場比賽，不會建立到「我的牌組」。</div><select name="guestDeckColor" style="margin-top:8px">${COLORS.map(c=>`<option value="${c.id}" ${(guestDeck?.color||'OTHER')===c.id?'selected':''}>${e(c.name)}</option>`).join('')}</select></div>`;
  const list=state.decks.filter(d=>d.ownerUid===playerId&&d.active!==false);
+ const original=!quick&&inMatchForm()?state.draft.original:null;
+ const samePlayers=original&&original.playerA===state.draft.playerA&&original.playerB===state.draft.playerB;
+ const prior=samePlayers?original['deck'+side]:'';
+ if(prior&&!list.some(d=>d.id===prior)){
+   const old=deck(prior);
+   list.unshift({id:prior,name:old?old.name+'（原牌組，已封存）':'原牌組 · '+shortId(prior),color:old?.color,original:true});
+ }
  const active=list.find(d=>d.id===chosen);
- const label=active?`${active.name} · ${colorOf(active.color).name}`:'';
- return `<div class="field"><label for="deck-combo-${side}">玩家 ${side} 使用牌組</label>
+ const query=!quick&&inMatchForm()?state.draft['query'+side]:undefined;
+ const label=query??(active?`${active.name} · ${colorOf(active.color).name}`:'');
+ return `<div class="field"><label for="deck-combo-${side}">${e(playerName(playerId))} 使用牌組</label>
    <div class="deck-combo" data-deck-combo="${side}">
      <input type="hidden" name="deck${side}" value="${e(active?.id||'')}">
      <div class="deck-combo-control">
@@ -387,12 +608,49 @@ function firstTurnDetails(){
  <p class="hint">已有先後攻紀錄：${sides.known} 場。另有 ${sides.unknown} 場歷史對戰未記錄先後攻，不影響總勝場、總勝率，但不參與先後攻勝率。</p>
  </div>`;
 }
-function deckDetailBody(){
- const d=deck(state.draft.id);
- if(!d)return '<div class="empty">找不到這副牌組。</div>';
+function deckReport(id,labels=new Map()){
+ let d=deck(id);
+ if(!d&&id?.startsWith(GUEST_DECK_ID+':')){
+   const guest=getStats().players.find(p=>p.id===GUEST_PLAYER_ID)?.deckStats.find(x=>x.id===id);
+   if(guest)d={...guest,ownerUid:GUEST_PLAYER_ID};
+ }
+ if(!d)return null;
  const mine=d.ownerUid===state.user?.uid;
- const history=mine?ownMatchHistory():state.matches;
- const info=deckDetailStats(d.ownerUid,d.id,history,state.players,state.decks);
+ const guest=d.ownerUid===GUEST_PLAYER_ID;
+ const history=mine?ownMatchHistory():guest?state.matches.filter(m=>
+   id===`${GUEST_DECK_ID}:${m.guestDeck?.name}:${m.guestDeck?.color}`):state.matches;
+ const info=deckDetailStats(d.ownerUid,guest?GUEST_DECK_ID:d.id,history,state.players,state.decks);
+ const resolve=row=>{
+   if(!row)return null;
+   const extra=labels.get(row.key);
+   return {...row,playerName:extra?.playerName||row.playerName,
+     deckName:extra?.deckName||row.deckName,color:extra?.color||row.color};
+ };
+ return {d,mine,info:{...info,matchups:info.matchups.map(resolve),
+   mostDefeated:resolve(info.mostDefeated),mostLostTo:resolve(info.mostLostTo)}};
+}
+async function resolveOpponentNames(draft){
+ const report=deckReport(draft.id);
+ if(!report||!adapter.getOpponentLabels)return;
+ const missing=report.info.matchups.filter(row=>row.playerId!==GUEST_PLAYER_ID&&
+   row.deckId&&(!player(row.playerId)||!deck(row.deckId))&&!draft.labels.has(row.key));
+ const gid=state.groupId;
+ for(let i=0;i<missing.length;i+=5){
+   if(gid!==state.groupId||state.draft.labels!==draft.labels)return;
+   await Promise.all(missing.slice(i,i+5).map(async row=>{
+     try{
+       const lookup=await adapter.getOpponentLabels(row.groupId||gid,row.playerId,row.deckId,
+         !player(row.playerId),!deck(row.deckId));
+       draft.labels.set(row.key,lookup);
+     }catch{draft.labels.set(row.key,{});}
+   }));
+ }
+ if(missing.length&&state.draft.labels===draft.labels)scheduleRender();
+}
+function deckDetailBody(){
+ const report=deckReport(state.draft.id,state.draft.labels);
+ if(!report)return '<div class="empty">找不到這副牌組。</div>';
+ const {d,mine,info}=report;
  const renderRole=(name,side)=>`<div class="deck-detail-role"><strong>${name}</strong><span>${side.wins} 勝 / ${side.losses} 敗</span><b>${side.rate}%</b><small>${side.games} 場</small></div>`;
  const renderOpponent=(title,item,type)=>`<section class="deck-opponent-card"><h4>${title}</h4>
    ${item?`<strong>${e(item.playerName)}</strong><span>${e(item.deckName)}</span><small>${type==='win'?'擊敗':'落敗'} ${item[type==='win'?'wins':'losses']} 場</small>`:'<p class="muted sm">尚無相關對戰紀錄</p>'}</section>`;
@@ -413,24 +671,75 @@ function deckDetailBody(){
   <h3>先後攻戰績</h3>
   <div class="deck-detail-roles">${renderRole('⚔ 先攻',info.sides.first)}${renderRole('🛡 後攻',info.sides.second)}</div>
   <p class="hint">未記錄先後攻：${info.sides.unknown} 場；僅列入總戰績，不納入先後攻勝率。</p>
-  <h3>對戰相性</h3>
+  <div class="matchup-heading"><h3>對戰相性</h3>
+   <button type="button" class="btn btn-outline btn-sm" data-action="deck-matchups">對手牌組戰績（${info.matchups.length}） →</button>
+  </div>
   <div class="deck-matchup-grid">${renderOpponent('克制最多',info.mostDefeated,'win')}${renderOpponent('被克制最多',info.mostLostTo,'loss')}</div>
   <p class="hint">依同一玩家＋對手牌組的對戰組合累計勝場／敗場；僅顯示有實際對戰紀錄的對手。</p>
   <p class="hint">這裡的勝負戰績是唯讀資料，編輯牌組只能修改封面、名稱與顏色。</p>
  </div>`;
 }
+function deckMatchupsBody(){
+ const draft=state.draft,report=deckReport(draft.id,draft.labels);
+ if(!report)return '<div class="empty">找不到這副牌組。</div>';
+ const {d,mine,info}=report;
+ const rows=info.matchups;
+ if(draft.sort==='rate')rows.sort((a,b)=>b.wins/b.games-a.wins/a.games||b.games-a.games);
+ if(draft.sort==='losses')rows.sort((a,b)=>b.losses-a.losses||b.games-a.games);
+ if(draft.sort==='wins')rows.sort((a,b)=>b.wins-a.wins||b.games-a.games);
+ return `<div class="matchups">
+  <div class="matchup-intro"><span class="dot" style="background:${colorOf(d.color).hex}"></span>
+   <h3>${e(d.name)}</h3><b>${info.games?info.rate+'%':'—'}</b></div>
+  <p class="muted sm">${mine?'我的所有戰團':'目前戰團'} · ${info.games} 場 · ${info.wins} 勝 ${info.losses} 敗</p>
+  ${rows.length?`<div class="matchup-filters">
+   <input id="matchup-search" type="search" aria-label="搜尋對手或牌組" placeholder="搜尋對手或牌組" value="${e(draft.search)}">
+   <select id="matchup-sort" aria-label="對手牌組排序">${optionsFor([['games','場次最多'],['rate','勝率最高'],['wins','勝場最多'],['losses','敗場最多']],draft.sort)}</select>
+  </div><table class="matchup-table">
+   <thead><tr><th>對手牌組</th><th>場次</th><th>勝</th><th>敗</th><th>勝率</th></tr></thead>
+   <tbody>${rows.map(r=>`<tr><th scope="row"><strong>${e(r.deckName)}</strong>
+    <small>${e(r.playerName)}${r.color?' · '+e(colorOf(r.color).name):''}${r.deckName==='未載入牌組'?' · '+e(shortId(r.deckId)):''}</small></th>
+    <td>${r.games}</td><td class="won">${r.wins}</td><td class="lost">${r.losses}</td>
+    <td><b>${r.rate}%</b><div class="matchup-bar"><span style="width:${r.rate}%"></span></div></td></tr>`).join('')}</tbody>
+  </table><p class="hint matchup-no-result" hidden>查無符合的對手或牌組。</p>
+  <p class="hint">勝敗以「${e(d.name)}」為準。同名牌組依持有者與牌組分開統計，訪客牌組依名稱和顏色區分。</p>`:
+   '<div class="empty">這副牌組還沒有對戰紀錄。</div>'}
+ </div>`;
+}
+function filterMatchups(){
+ const keyword=state.draft.search.trim().toLocaleLowerCase();
+ let found=false;
+ for(const row of app.querySelectorAll('.matchup-table tbody tr')){
+   row.hidden=!row.cells[0].textContent.toLocaleLowerCase().includes(keyword);
+   if(!row.hidden)found=true;
+ }
+ const empty=$('.matchup-no-result');if(empty)empty.hidden=found;
+}
+function playerDecksBody(){
+ const p=getStats().players.find(p=>p.id===state.draft.id);
+ if(!p)return '<div class="empty">找不到玩家。</div>';
+ return `<div class="player-deck-list">${topDecksByWinRate(p.deckStats,p.deckStats.length).map(d=>`
+   <button type="button" data-action="deck-detail" data-id="${e(d.id)}">
+    <span class="dot" style="background:${colorOf(d.color).hex}"></span>
+    <span>${e(d.name)}<small>${d.games} 場 · ${d.wins} 勝 ${d.losses} 敗</small></span>
+    <b>${d.rate}% →</b></button>`).join('')}</div>`;
+}
 function matchModalBody(){
   const d=state.draft;
   const pa=player(d.playerA),pb=player(d.playerB);
-  return `<div class="mode-note">⚔ 每場只需要一個人填寫。${isPersonal()?'個人戰團可選「訪客玩家」，不需邀請對方註冊。訪客牌組僅保存於本場結果中。':'玩家 A 預設為你，也能代填群組內兩人的對戰。'}</div><form data-form="${d.isEdit?'edit-match':'new-match'}"><div class="form-grid"><div class="field"><label>玩家 A</label><select name="playerA" id="player-a">${pickerOptions(state.players,d.playerA,'',isPersonal())}</select></div><div class="field"><label>玩家 B</label><select name="playerB" id="player-b">${pickerOptions(state.players,d.playerB,d.playerA,isPersonal())}</select></div>${deckInputFor(d.playerA,'A',d.deckA,d.guestDeck)}${deckInputFor(d.playerB,'B',d.deckB,d.guestDeck)}${firstPlayerSelect(d.playerA,d.playerB,d.firstPlayer===undefined?d.playerA:d.firstPlayer)}<div class="field field-full"><label>本場勝者</label><div class="winner-options"><button class="winner-option ${d.winner===d.playerA?'selected':''}" type="button" data-action="pick-winner" data-winner="A">🏆 ${e(pa?.nickname||'玩家 A')}</button><button class="winner-option ${d.winner===d.playerB?'selected':''}" type="button" data-action="pick-winner" data-winner="B">🏆 ${e(pb?.nickname||'玩家 B')}</button></div></div><div class="field field-full"><label>實際對戰日期與時間</label><input type="datetime-local" name="playedAt" value="${e(state.draft.playedAt||localDateTimeValue())}" required><div class="hint">預設為現在；以實際對戰時間排序計算連勝；補登舊紀錄會插入對應日期，不會因登錄時間改變順序。</div></div><div class="field field-full"><label>備註（選填）</label><textarea name="note" maxlength="200" placeholder="例如：野場、三局兩勝…">${e(d.note||'')}</textarea></div></div><div class="modal-footer"><button type="button" class="btn btn-ghost" data-action="close-modal">取消</button><button type="submit" class="btn btn-primary" ${state.players.length<2?'disabled':''}>${d.isEdit?'儲存修改':'儲存戰績'} →</button></div></form>`;
+  return `<div class="mode-note">⚔ 每場只需要一個人填寫。${isPersonal()?'個人戰團可選「訪客玩家」，不需邀請對方註冊。訪客牌組僅保存於本場結果中。':'玩家 A 預設為你，也能代填群組內兩人的對戰。'}</div><form data-form="${d.isEdit?'edit-match':'new-match'}"><div class="form-grid"><div class="field"><label>玩家 A</label><select name="playerA" id="player-a">${pickerOptions(state.players,d.playerA,'',isPersonal())}</select></div><div class="field"><label>玩家 B</label><select name="playerB" id="player-b">${pickerOptions(state.players,d.playerB,d.playerA,isPersonal())}</select></div>${deckInputFor(d.playerA,'A',d.deckA,d.guestDeck)}${deckInputFor(d.playerB,'B',d.deckB,d.guestDeck)}${firstPlayerSelect(d.playerA,d.playerB,d.firstPlayer===undefined?d.playerA:d.firstPlayer)}<div class="field field-full"><label>本場勝者</label><div class="winner-options"><button class="winner-option ${d.winner===d.playerA?'selected':''}" type="button" data-action="pick-winner" data-winner="A">🏆 ${e(pa?.nickname||'玩家 A')}</button><button class="winner-option ${d.winner===d.playerB?'selected':''}" type="button" data-action="pick-winner" data-winner="B">🏆 ${e(pb?.nickname||'玩家 B')}</button></div></div><div class="field field-full"><label>實際對戰日期與時間</label><input type="datetime-local" name="playedAt" value="${e(state.draft.playedAt||localDateTimeValue())}" required><div class="hint">預設為現在；以實際對戰時間排序計算連勝；補登舊紀錄會插入對應日期，不會因登錄時間改變順序。</div></div>${durationFields(d)}<div class="field field-full"><label>備註（選填）</label><textarea name="note" maxlength="200" placeholder="例如：野場、三局兩勝…">${e(d.note||'')}</textarea></div></div><div class="modal-footer"><button type="button" class="btn btn-ghost" data-action="close-modal">取消</button><button type="submit" class="btn btn-primary" ${state.players.length<2?'disabled':''}>${d.isEdit?'儲存修改':'儲存戰績'} →</button></div></form>`;
 }
-function timedMatchEditBody(){
+function fixedMatchEditBody(tournament=false){
  const d=state.draft;
- return `<p class="mode-note">計時對戰已保存回合與先後攻；只允許修正勝者與備註，不會更動計時資料。</p><form data-form="edit-timed-match">
-  <div class="field"><label>本場勝者</label><div class="winner-options">
-   <button type="button" class="winner-option ${d.winner===d.playerA?'selected':''}" data-action="pick-winner" data-winner="A">🏆 ${e(playerName(d.playerA))}</button>
-   <button type="button" class="winner-option ${d.winner===d.playerB?'selected':''}" data-action="pick-winner" data-winner="B">🏆 ${e(playerName(d.playerB))}</button>
-  </div></div><div class="field mt"><label>備註</label><textarea name="note" maxlength="200">${e(d.note||'')}</textarea></div>
+ const note=tournament?'修正牌組與時長不會變更勝者或賽程。':'可修正雙方牌組、勝者和備註。計時、回合與先後攻會保留。';
+ return `<p class="mode-note">${note}</p><form data-form="${tournament?'edit-tournament-match':'edit-timed-match'}">
+  <div class="form-grid">
+   ${deckInputFor(d.playerA,'A',d.deckA,d.guestDeck)}
+   ${deckInputFor(d.playerB,'B',d.deckB,d.guestDeck)}
+   ${tournament?durationFields(d):`<div class="field field-full"><label>本場勝者</label><div class="winner-options">
+    <button type="button" class="winner-option ${d.winner===d.playerA?'selected':''}" data-action="pick-winner" data-winner="A">🏆 ${e(playerName(d.playerA))}</button>
+    <button type="button" class="winner-option ${d.winner===d.playerB?'selected':''}" data-action="pick-winner" data-winner="B">🏆 ${e(playerName(d.playerB))}</button>
+   </div></div><div class="field field-full"><label>備註</label><textarea name="note" maxlength="200">${e(d.note||'')}</textarea></div>`}
+  </div>
   <div class="modal-footer"><button type="button" class="btn btn-ghost" data-action="close-modal">取消</button><button type="submit" class="btn btn-primary">儲存修改</button></div>
  </form>`;
 }
@@ -468,7 +777,7 @@ function playerModalBody(){
       <div class="stats-cell"><b>${stats.games}</b><span>場次</span></div>
       <div class="stats-cell"><b>${stats.wins}</b><span>勝場</span></div>
       <div class="stats-cell"><b>${stats.rate}%</b><span>勝率</span></div></div>`:''}
-    ${topDecks.length?`<section class="card" style="margin-top:14px"><div class="section-head"><h3>牌組勝率 TOP 5</h3><span class="tag">此戰團 · 最多五副</span></div><div class="deck-top-five">${topDecks.map((d,i)=>`<div class="deck-top-five-item"><span class="deck-top-five-rank">${i+1}</span><button type="button" class="deck-top-five-open" data-action="deck-detail" data-id="${e(d.id)}" aria-label="查看 ${e(d.name)} 詳細牌組戰績">${deckArtwork(stats.id,d.id,d.name,'deck-art-top-five')}</button><div class="deck-top-five-info"><strong>${e(d.name)}${card?.showFavoriteDeck&&favoriteId===d.id?' <span class="deck-fav-tag">♡ 最愛</span>':''}</strong><span>${e(colorOf(d.color).name)} · ${d.games} 場 / ${d.wins} 勝 / ${d.losses} 敗</span></div><b class="deck-top-five-rate">${d.rate}%</b></div>`).join('')}</div><p class="hint">依勝率排序；相同勝率優先顯示場次較多的牌組。</p></section>`:''}
+    ${topDecks.length?`<section class="card" style="margin-top:14px"><div class="section-head"><h3>牌組勝率 TOP 5</h3><span class="tag">此戰團 · 最多五副</span></div><div class="deck-top-five">${topDecks.map((d,i)=>`<div class="deck-top-five-item"><span class="deck-top-five-rank">${i+1}</span><button type="button" class="deck-top-five-open" data-action="deck-detail" data-id="${e(d.id)}" aria-label="查看 ${e(d.name)} 詳細牌組戰績">${deckArtwork(stats.id,d.id,d.name,'deck-art-top-five')}</button><div class="deck-top-five-info"><strong>${e(d.name)}${card?.showFavoriteDeck&&favoriteId===d.id?' <span class="deck-fav-tag">♡ 最愛</span>':''}</strong><span>${e(colorOf(d.color).name)} · ${d.games} 場 / ${d.wins} 勝 / ${d.losses} 敗</span></div><b class="deck-top-five-rate">${d.rate}%</b></div>`).join('')}</div><p class="hint">依勝率排序，相同勝率優先顯示場次較多的牌組。</p>${stats.deckStats.length>5?`<button type="button" class="btn btn-outline btn-full" data-action="player-decks" data-id="${e(stats.id)}">全部出賽牌組（${stats.deckStats.length}） →</button>`:''}</section>`:''}
     ${total?`<h3 style="margin-top:18px">個人公開總戰績</h3><div class="stats-detail">
       <div class="stats-cell"><b>${Number(total.games)||0}</b><span>總場次</span></div>
       <div class="stats-cell"><b>${Number(total.wins)||0}</b><span>勝場</span></div>
@@ -520,14 +829,15 @@ function tournamentMatchModalBody(){
       <option value="${e(m.b)}">${e(tournamentNickname(t,m.b))} 勝</option>
     </select></div>
     <div class="field mt"><label>實際對戰日期與時間</label><input type="datetime-local" name="playedAt" value="${localDateTimeValue()}" required><div class="hint">預設目前時間，也可以補登過去的對戰。</div></div>
+    ${durationFields()}
     <div class="field mt"><label>備註（選填）</label><textarea name="note" maxlength="200" placeholder="戰術、轉捩點、加賽等"></textarea></div>
     ${!da.length||!db.length?'<p class="hint">雙方必須先建立至少一副啟用中的牌組，才能登錄此場。</p>':''}
     <div class="modal-footer"><button type="button" class="btn btn-ghost" data-action="close-modal">取消</button><button type="submit" class="btn btn-primary" ${da.length&&db.length?'':'disabled'}>儲存本場並晉級 →</button></div>
    </form>
  </div>`;
 }
-function renderModal(){if(!state.modal)return '';let title,body;switch(state.modal){case 'match':title='新增對戰紀錄';body=matchModalBody();break;case 'match-edit':title='編輯對戰紀錄';body=matchModalBody();break;case 'match-edit-timed':title='編輯計時對戰結果';body=timedMatchEditBody();break;case 'match-detail':title='對戰詳情';body=matchDetailBody();break;case 'deck-detail':title='牌組詳情';body=deckDetailBody();break;case 'turn-stats':title='先後攻戰績';body=firstTurnDetails();break;case 'frame-settings':title='設定外框';body=frameInventory();break;case 'level-guide':title='玩家等級說明';body=levelGuide();break;case 'streak-guide':title='連勝外框說明';body=streakGuide();break;case 'card-settings':title='設定個人名片';body=playerCardSettings();break;case 'account-info':title='帳號資訊';body=accountInfoBody();break;case 'tournament-detail':title='錦標賽詳情';body=tournamentDetailBody();break;case 'tournament-match':title='設定錦標賽對戰';body=tournamentMatchModalBody();break;case 'deck':title=state.draft.id?'編輯牌組':'新增牌組';body=deckModalBody();break;case 'player':title='玩家詳細戰績';body=playerModalBody();break;case 'tournament-create':title='建立錦標賽';body=`<form data-form="create-tournament"><div class="field"><label>錦標賽名稱</label><input name="title" minlength="2" maxlength="60" required placeholder="例如：UA 週末冠軍盃"></div><div class="field mt"><label>選擇賽制</label><select name="format" required><option value="single">單淘汰（輸一場即淘汰）</option><option value="swiss">瑞士制（依積分每輪重新配對）</option></select><p class="hint">名單建立完成後才會產生賽程。瑞士制輪次依人數自動決定，最多五輪。</p></div><div class="field mt"><label>賽事說明（選填）</label><textarea name="description" maxlength="240" rows="3" placeholder="例如：友誼賽、集合時間、對戰規則"></textarea></div><div class="field mt"><label>錦標賽舉辦日期與時間</label><input type="datetime-local" name="eventAt" required value="${localDateTimeValue()}"><div class="hint">預設目前時間，可填寫實際舉辦的過去日期；每場淘汰賽還會各自記錄對戰時間。</div></div><div class="alert" style="margin-top:14px">可從戰團挑選正式玩家或輸入訪客名稱。只有房主可確定名單、產生賽程與登錄勝者。公開觀賽連結可免登入查看賽程，不會公開私人對戰團與牌組資料。</div><div class="modal-footer"><button type="button" class="btn btn-ghost" data-action="close-modal">取消</button><button type="submit" class="btn btn-primary">建立錦標賽</button></div></form>`;break;case 'more':title='功能選單';body=`<div class="more-links">${[['profile','◉ 個人資料'],['groups','⇄ 我的對戰團'],['players','♟ 玩家排行'],['rules','✦ 規則 AI']].map(([id,label])=>`<button class="nav" data-tab="${id}">${label}</button>`).join('')}</div>`;break;case 'invite':title='邀請朋友';body=`<p class="muted sm">將連結傳給朋友，對方註冊登入後就能加入你的對戰群組。具有連結的人可申請加入，請只傳給信任的朋友。</p><div class="divider"></div><label>對戰團名稱</label><div class="group-pill" style="display:inline-block;margin-bottom:17px">${e(state.group?.name)}</div><label>邀請連結</label><div class="invite-id"><span class="mono">${e(inviteUrl())}</span><button class="btn btn-primary btn-sm" data-action="copy-invite">複製</button></div><div class="hint">好友完成登入後即可進入群組；同一個帳號可參加多個群組。</div>`;break;default:body='';title='';}
-  return `<div class="modal-backdrop" data-action="backdrop"><div class="modal" role="dialog" aria-modal="true" aria-label="${e(title)}"><div class="modal-header"><h2>${e(title)}</h2><button class="close" data-action="close-modal" aria-label="關閉視窗">✕</button></div>${body}</div></div>`;
+function renderModal(){if(!state.modal)return '';let title,body;switch(state.modal){case 'match':title='新增對戰紀錄';body=matchModalBody();break;case 'match-edit':title='編輯對戰紀錄';body=matchModalBody();break;case 'match-edit-timed':title='編輯計時對戰結果';body=fixedMatchEditBody();break;case 'match-edit-tournament':title='編輯賽事牌組與時長';body=fixedMatchEditBody(true);break;case 'match-detail':title='對戰詳情';body=matchDetailBody();break;case 'deck-matchups':title='對手牌組戰績';body=deckMatchupsBody();break;case 'player-decks':title='全部出賽牌組';body=playerDecksBody();break;case 'deck-detail':title='牌組詳情';body=deckDetailBody();break;case 'turn-stats':title='先後攻戰績';body=firstTurnDetails();break;case 'frame-settings':title='設定外框';body=frameInventory();break;case 'level-guide':title='玩家等級說明';body=levelGuide();break;case 'streak-guide':title='連勝外框說明';body=streakGuide();break;case 'card-settings':title='設定個人名片';body=playerCardSettings();break;case 'account-info':title='帳號資訊';body=accountInfoBody();break;case 'tournament-detail':title='錦標賽詳情';body=tournamentDetailBody();break;case 'tournament-match':title='設定錦標賽對戰';body=tournamentMatchModalBody();break;case 'deck':title=state.draft.id?'編輯牌組':'新增牌組';body=deckModalBody();break;case 'player':title='玩家詳細戰績';body=playerModalBody();break;case 'tournament-create':title='建立錦標賽';body=`<form data-form="create-tournament"><div class="field"><label>錦標賽名稱</label><input name="title" minlength="2" maxlength="60" required placeholder="例如：UA 週末冠軍盃"></div><div class="field mt"><label>選擇賽制</label><select name="format" required><option value="single">單淘汰（輸一場即淘汰）</option><option value="swiss">瑞士制（依積分每輪重新配對）</option></select><p class="hint">名單建立完成後才會產生賽程。瑞士制輪次依人數自動決定，最多五輪。</p></div><div class="field mt"><label>賽事說明（選填）</label><textarea name="description" maxlength="240" rows="3" placeholder="例如：友誼賽、集合時間、對戰規則"></textarea></div><div class="field mt"><label>錦標賽舉辦日期與時間</label><input type="datetime-local" name="eventAt" required value="${localDateTimeValue()}"><div class="hint">預設目前時間，可填寫實際舉辦的過去日期；每場淘汰賽還會各自記錄對戰時間。</div></div><div class="alert" style="margin-top:14px">可從戰團挑選正式玩家或輸入訪客名稱。只有房主可確定名單、產生賽程與登錄勝者。公開觀賽連結可免登入查看賽程，不會公開私人對戰團與牌組資料。</div><div class="modal-footer"><button type="button" class="btn btn-ghost" data-action="close-modal">取消</button><button type="submit" class="btn btn-primary">建立錦標賽</button></div></form>`;break;case 'more':title='功能選單';body=`<div class="more-links">${[['trends','↗ 戰績趨勢'],['profile','◉ 個人資料'],['groups','⇄ 我的對戰團'],['players','♟ 玩家排行'],['rules','✦ 規則 AI']].map(([id,label])=>`<button class="nav" data-tab="${id}">${label}</button>`).join('')}</div>`;break;case 'invite':title='邀請朋友';body=`<p class="muted sm">將連結傳給朋友，對方註冊登入後就能加入你的對戰群組。具有連結的人可申請加入，請只傳給信任的朋友。</p><div class="divider"></div><label>對戰團名稱</label><div class="group-pill" style="display:inline-block;margin-bottom:17px">${e(state.group?.name)}</div><label>邀請連結</label><div class="invite-id"><span class="mono">${e(inviteUrl())}</span><button class="btn btn-primary btn-sm" data-action="copy-invite">複製</button></div><div class="hint">好友完成登入後即可進入群組；同一個帳號可參加多個群組。</div>`;break;default:body='';title='';}
+  return `<div class="modal-backdrop" data-action="backdrop"><div class="modal" data-modal="${e(state.modal)}" role="dialog" tabindex="-1" aria-modal="true" aria-label="${e(title)}"><div class="modal-header">${state.modalStack.length?'<button type="button" class="modal-back" data-action="modal-back">← 上一頁</button>':''}<h2>${e(title)}</h2><button type="button" class="close" data-action="close-dialogs" aria-label="關閉視窗">✕</button></div>${body}</div></div>`;
 }
 
 function groupHubPage(){
@@ -779,15 +1089,18 @@ function quickSetupPage(){
 function quickResultForm(s){
   const timed=Boolean(s),d=s||state.quickPending;
   if(!d)return '';
-  return `${timed?'<div class="modal-backdrop quick-result-backdrop"><div class="modal quick-result-dialog" role="dialog" aria-modal="true" aria-label="登錄計時對戰結果">':''}<section class="card quick-form"><div class="section-head"><h3>🏆 登錄勝負結果</h3><button class="btn btn-ghost btn-sm" data-action="${timed?'quick-result-close':'quick-new'}">取消</button></div>
+  return `${timed?'<div class="modal-backdrop quick-result-backdrop"><div class="modal quick-result-dialog" role="dialog" aria-modal="true" aria-label="登錄計時對戰結果">':''}<section class="card quick-form"><div class="section-head"><h3>🏆 登錄勝負結果</h3><button class="btn btn-ghost btn-sm" data-action="${timed?'quick-result-close':'quick-setup-back'}">← 返回</button></div>
     <p class="muted sm">${e(playerName(d.playerA))}（${e(battleDeckName(d,'A'))}） VS ${e(playerName(d.playerB))}（${e(battleDeckName(d,'B'))}）</p>
     ${timed?`<p class="hint">提交時會自動結束目前回合，儲存每回合及兩位玩家累計用時。時間用完不會自動判定勝者。</p>`:''}
     <form data-form="quick-result"><div class="field mt"><label>本場勝利者</label><select name="winner" required><option value="${e(d.playerA)}">🏆 ${e(playerName(d.playerA))}</option><option value="${e(d.playerB)}">🏆 ${e(playerName(d.playerB))}</option></select></div>
     ${!timed?firstPlayerSelect(d.playerA,d.playerB,d.playerA):''}
-    ${!timed?`<div class="field mt"><label>實際對戰日期與時間</label><input type="datetime-local" name="playedAt" required value="${localDateTimeValue()}"><div class="hint">可回填過去時間；登錄時間另外保存。</div></div>`:`<div class="hint">對戰時間使用計時開始時間。</div>`}<div class="field mt"><label>備註（選填）</label><textarea name="note" maxlength="200" placeholder="例如：時間到、加賽等"></textarea></div>
+    ${!timed?`<div class="field mt"><label>實際對戰日期與時間</label><input type="datetime-local" name="playedAt" required value="${localDateTimeValue()}"><div class="hint">可回填過去時間；登錄時間另外保存。</div></div>${durationFields()}`:`<div class="hint">對戰時間使用計時開始時間。</div>`}<div class="field mt"><label>備註（選填）</label><textarea name="note" maxlength="200" placeholder="例如：時間到、加賽等"></textarea></div>
     <button class="btn btn-primary" type="submit" style="margin-top:15px">確認儲存結果 →</button></form></section>${timed?'</div></div>':''}`;
 }
 function quickSessionPage(s){
+ // Keep the original clock/session intact. Corrections live on the official result.
+ const result=s.status==='finished'&&state.matches.find(m=>m.id===s.resultMatchId&&m.quickMatchId===s.id);
+ if(result)s={...s,deckA:result.deckA,deckB:result.deckB,guestDeck:result.guestDeck};
  const c=quickClock(s),playing=['ready','running'].includes(s.status),timedDone=s.status==='finished',paused=!!s.pausedAtMs;
  const total=mmss(c.remainingMs);
  const turnRows=(s.turns||[]).slice().reverse().map((t,i)=>`<tr><td>${s.turns.length-i}</td><td>${e(playerName(t.playerId))}</td><td class="mono">${mmss(t.durationMs)}</td></tr>`).join('');
@@ -813,7 +1126,7 @@ function quickSessionPage(s){
  </div>`).join('')}</div>
  
  <div class="hint">按「回合結束」會立即啟動對方回合；只有按下暫停，才會停止整場倒數與玩家時間。關閉頁面不會自動暫停。</div>
- <div class="quick-summary"><span>已完成回合：<b>${c.turns}</b></span><span>未歸屬空檔：<b class="qm-gap">${mmss(c.unattributedMs)}</b></span></div>
+ <div class="quick-summary">${s.startedAtMs?`<span>對戰時長 <b class="qm-elapsed">${mmss(c.elapsedMs)}</b></span>`:''}<span>已完成回合：<b>${c.turns}</b></span><span>未歸屬空檔：<b class="qm-gap">${mmss(c.unattributedMs)}</b></span></div>
  ${playing?`${!paused&&(s.duelRolled===undefined||!!s.startedAtMs)?`<button class="btn btn-primary btn-full" data-action="quick-result-open" style="margin-top:18px">🏆 結束對戰並登錄結果</button>`:''}<button class="btn btn-ghost btn-full" style="margin-top:8px" data-action="quick-cancel">取消本場（不計勝負）</button>`:''}
  ${(s.turns||[]).length?`<div class="divider"></div><h3 class="quick-history-title">回合用時紀錄</h3><div class="table-wrap"><table class="table"><thead><tr><th>回合</th><th>玩家</th><th>花費時間</th></tr></thead><tbody>${turnRows}</tbody></table></div>`:''}
  </section>${state.quickResultOpen&&playing?quickResultForm(s):''}`;
@@ -834,7 +1147,7 @@ function quickHistoryRows(items){
  return `<div class="quick-list">${shown.map(q=>`<div class="quick-list-entry">
    <button type="button" class="quick-list-row ${state.quickSessionId===q.id&&!state.quickCreate?'selected':''}" data-action="quick-select" data-id="${e(q.id)}">
     <span class="quick-list-meta"><strong>${e(playerName(q.playerA))} vs ${e(playerName(q.playerB))}</strong>
-     <small>${e(new Date(q.startedAtMs||q.createdAtMs||Date.now()).toLocaleString('zh-TW',{timeZone:'Asia/Taipei',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}))}</small></span>
+     <small>${e(new Date(q.startedAtMs||q.createdAtMs||Date.now()).toLocaleString('zh-TW',{timeZone:'Asia/Taipei',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}))} ${q.startedAtMs?durationBadge({durationMs:quickClock(q).elapsedMs}):''}</small></span>
     <span class="tag">${q.status==='finished'?'已完成':q.status==='ready'?'待開始':q.status==='running'?(q.pausedAtMs?'已暫停':quickClock(q).expired?'已超時':'進行中'):'已取消'}</span>
    </button>
    ${canRemoveQuick(q)?`<div class="quick-history-settings">
@@ -894,7 +1207,7 @@ function refreshQuickClock(){
  const s=state.quickMatches.find(x=>x.id===state.quickSessionId);if(!s)return;
  const c=quickClock(s);const container=$('.quick-session');if(!container)return;
  const text=(sel,value)=>{const el=container.querySelector(sel);if(el)el.textContent=value};
- text('.qm-time-left',mmss(c.remainingMs));text('.qm-player-a',mmss(c.playerAMs));text('.qm-player-b',mmss(c.playerBMs));text('.qm-gap',mmss(c.unattributedMs));
+ text('.qm-elapsed',mmss(c.elapsedMs));text('.qm-time-left',mmss(c.remainingMs));text('.qm-player-a',mmss(c.playerAMs));text('.qm-player-b',mmss(c.playerBMs));text('.qm-gap',mmss(c.unattributedMs));
  text('.qm-time-state',s.pausedAtMs?'⏸ 已暫停 · 點「繼續計時」恢復':c.expired?'時間已到，請登錄結果':s.duelRolled===false?'請先按「開始決鬥」':s.duelRolled===true&&!s.firstPlayer?'等待選擇先後攻':!s.startedAtMs?'先攻者按回合開始才啟動計時':s.activePlayer?`目前回合：${playerName(s.activePlayer)}`:'等待回合開始');
  container.querySelector('.quick-clock')?.classList.toggle('expired',c.expired);
  if(c.expired)container.querySelectorAll('[data-action="quick-turn-start"]').forEach(b=>b.disabled=true);
@@ -902,8 +1215,40 @@ function refreshQuickClock(){
 // The display shows whole seconds. Avoid 4 UI wakeups per second on every tab.
 setInterval(refreshQuickClock,1000);
 function inviteUrl(){let url=new URL(location.href);url.search='';url.hash='';url.searchParams.set('join',state.groupId);return url.href}
-function render(){if(!state.user){authPage();return}if(!state.groupId){setupPage();return}const pages={overview:overviewPage,quick:quickPage,matches:matchesPage,decks:decksPage,players:playersPage,rules:rulesPage,tournaments:tournamentPage,profile:profilePage,groups:groupHubPage};shell((pages[state.tab]||overviewPage)())}
-function openModal(kind,draft={}){state.modal=kind;state.draft=draft;render()}
+function render(){
+ if(!state.modal)state.modalStack.length=0;
+ if(state.tab!=='trends')activeChart=null;
+ if(!state.user){authPage();return}
+ if(!state.groupId){setupPage();return}
+ const old=$('[data-modal]');
+ const scroll=old?.dataset.modal===state.modal?old.scrollTop:0;
+ const pages={overview:overviewPage,quick:quickPage,matches:matchesPage,trends:trendsPage,decks:decksPage,players:playersPage,rules:rulesPage,tournaments:tournamentPage,profile:profilePage,groups:groupHubPage};
+ shell((pages[state.tab]||overviewPage)());
+ if(state.modal==='deck-matchups')filterMatchups();
+ const modal=$('[data-modal]');
+ if(modal)modal.scrollTop=scroll;
+}
+function closeDialogs(){
+ state.modalStack.length=0;
+ state.modal=null;state.draft={};
+}
+function openModal(kind,draft={}){
+ if(state.modal){
+   state.modalStack.push({modal:state.modal,draft:state.draft,playerCard:state.playerCard,
+     scroll:$('[data-modal]')?.scrollTop||0});
+ }else state.modalStack.length=0;
+ state.modal=kind;state.draft=draft;render();
+ $('[data-modal]')?.focus({preventScroll:true});
+}
+function backModal(saved=false){
+ const previous=state.modalStack.pop();
+ if(!previous){closeDialogs();render();return;}
+ state.modal=previous.modal;state.draft=previous.draft;state.playerCard=previous.playerCard;
+ if(saved)state.draft.settingsOpen=false;
+ render();
+ const modal=$('[data-modal]');
+ if(modal){modal.scrollTop=previous.scroll;modal.focus({preventScroll:true});}
+}
 function pickDeck(uid,selectedId=''){return resolvePlayerDeckSelection(uid,selectedId,state.decks)}
 function newMatch(){
  if(state.players.length<2){toast('請先加入群組或使用個人戰團的訪客模式。',true);return}
@@ -927,6 +1272,7 @@ async function loadGroup(gid){
   if(historyStartTimer){clearTimeout(historyStartTimer);historyStartTimer=null;}
   tournamentRequestUnsub();tournamentRequestUnsub=()=>{};unsub();unsub=()=>{};state.groupId='';state.group=await adapter.getGroup(gid);
   state.groupDetails[gid]=state.group.name;groupInfoRequested.add(gid);
+  closeDialogs();state.trend=defaultTrend();state.durationFilter='';state.playerFilter='';state.matchFrom='';state.matchTo='';
   state.groupId=gid;state.tab='overview';state.quickDraft={};state.players=[];state.decks=[];state.matches=[];state.quickMatches=[];state.tournaments=[];state.tournamentRequests=[];state.myTournamentRequest=false;state.tournamentId='';state.quickSessionId='';state.quickCreate=true;state.quickResultOpen=false;state.quickPending=null;
   safeStoreSet(`ua-arena-last-${state.user.uid}`,gid);
   unsub=adapter.subscribe(gid,snapshot=>{
@@ -1044,7 +1390,8 @@ function restartPersonalHistory(){
     state.personalHistory=records;
     state.historyReady=state.groupIds.every(id=>Object.prototype.hasOwnProperty.call(records,id));
     if(state.historyReady)void maybeSyncProgression();
-    if((['profile','decks'].includes(state.tab)&&!state.modal)||['deck-detail','turn-stats'].includes(state.modal))scheduleRender();
+    if((['profile','decks'].includes(state.tab)&&!state.modal)||['deck-detail','deck-matchups','turn-stats'].includes(state.modal))scheduleRender();
+    if(state.historyReady&&['deck-detail','deck-matchups'].includes(state.modal))void resolveOpponentNames(state.draft);
   },err=>{console.warn('個人戰績同步失敗',err);toast(readableError(err),true)});
 }
 const groupInfoRequested=new Set();
@@ -1084,7 +1431,7 @@ function ensurePersonalTournaments(){
  restartPersonalTournaments();
 }
 async function afterAuth(user){
- state.user=user;state.groupId='';state.modal=null;
+ state.user=user;state.groupId='';closeDialogs();
  if(!user){
    unsub();historyUnsub();historyUnsub=()=>{};
    personalTournamentUnsub();personalTournamentUnsub=()=>{};
@@ -1166,6 +1513,14 @@ async function handleAction(action,el){
     if(el.dataset.id!==state.groupId)await loadGroup(el.dataset.id);
     state.tab='matches';state.playerFilter=state.user.uid;render();
   });break;
+  case 'trend-range':{
+    const days=Number(el.dataset.days),now=Date.now();
+    state.trend.from=days?taipeiDate(now-(days-1)*86400000):'';
+    state.trend.to=days?taipeiDate(now):'';render();break;
+  }
+  case 'trend-mode':state.trend.cumulative=el.dataset.mode==='cumulative';render();break;
+  case 'trend-player':chooseTrendPlayer(el.dataset.id);break;
+  case 'trend-step':if(activeChart)selectChartIndex($('#trend-plot'),activeChart.index+Number(el.dataset.step));break;
   case 'more-menu':openModal('more');break;
   case 'reward-dismiss':dismissReward();break;
   case 'reward-visit-frames':dismissReward(true);break;
@@ -1276,19 +1631,28 @@ async function handleAction(action,el){
      });
    }break;
    case 'new-match':newMatch();break;
-   case 'match-detail':openModal('match-detail',{id:el.dataset.id,settingsOpen:false});break;
+   case 'match-detail':{
+     const m=state.matches.find(x=>x.id===el.dataset.id);
+     openModal('match-detail',{id:el.dataset.id,settingsOpen:false});
+     if(m){loadPlayerDecksSoon(m.playerA);loadPlayerDecksSoon(m.playerB);}
+     break;
+   }
    case 'match-settings':state.draft.settingsOpen=!state.draft.settingsOpen;render();break;
    case 'match-edit':{
      const m=state.matches.find(x=>x.id===el.dataset.id);
-     if(!m||m.status!=='active'||m.tournamentId)throw new Error('此戰績無法直接編輯。');
+     if(!m||m.status!=='active')throw new Error('此戰績無法直接編輯。');
+     if(m.tournamentId&&(m.recordedBy!==state.user.uid||!state.tournaments.some(t=>t.id===m.tournamentId&&t.createdBy===state.user.uid)))
+       throw new Error('只有賽事房主可編輯此戰績。');
      if(!m.quickMatchId&&m.recordedBy!==state.user?.uid&&!isOwner())throw new Error('只有登錄者或對戰團房主可編輯一般戰績。');
-     if(m.quickMatchId){openModal('match-edit-timed',{id:m.id,playerA:m.playerA,playerB:m.playerB,winner:m.winner,note:m.note||''});break;}
-     openModal('match-edit',{id:m.id,isEdit:true,playerA:m.playerA,playerB:m.playerB,
-       deckA:m.deckA,deckB:m.deckB,guestDeck:m.guestDeck||guestDefault(),
+     const type=m.quickMatchId?'match-edit-timed':m.tournamentId?'match-edit-tournament':'match-edit';
+     const ms=matchDurationMs(m);
+     openModal(type,{id:m.id,isEdit:true,original:m,playerA:m.playerA,playerB:m.playerB,
+       deckA:m.deckA,deckB:m.deckB,guestDeck:m.guestDeck?{...m.guestDeck}:guestDefault(),
+       durationMinutes:ms===null?'':Math.floor(ms/60000),durationSeconds:ms===null?'':Math.floor(ms/1000)%60,
        firstPlayer:m.firstPlayer||'',winner:m.winner,note:m.note||'',playedAt:localDateTimeValue(matchTimeMs(m))});
      loadPlayerDecksSoon(m.playerA);loadPlayerDecksSoon(m.playerB);
      break;
-   }case 'clear-match-filters':state.playerFilter='';state.matchFrom='';state.matchTo='';render();break;
+   }case 'clear-match-filters':state.playerFilter='';state.matchFrom='';state.matchTo='';state.durationFilter='';render();break;
   case 'open-quick':state.tab='quick';state.modal=null;state.quickCreate=true;state.quickSessionId='';state.quickPending=null;state.quickResultOpen=false;ensureQuickDraft();render();loadPlayerDecksSoon(state.quickDraft.playerA);loadPlayerDecksSoon(state.quickDraft.playerB);break;
   case 'quick-new':state.quickCreate=true;state.quickSessionId='';state.quickPending=null;state.quickResultOpen=false;ensureQuickDraft(true);render();loadPlayerDecksSoon(state.quickDraft.playerA);loadPlayerDecksSoon(state.quickDraft.playerB);break;
   case 'deck-combo-toggle':{
@@ -1318,6 +1682,7 @@ async function handleAction(action,el){
    }
   case 'quick-result-open':state.quickResultOpen=true;render();document.querySelector('.quick-result-dialog select[name="winner"]')?.focus();break;
   case 'quick-cancel':if(confirm('放棄這場計時對戰？不會產生勝負紀錄，計時資料將保留為已取消。'))await runBusy(async()=>{await adapter.changeQuickMatch(state.groupId,state.quickSessionId,state.user.uid,'cancel');toast('已取消計時對戰。')});break;
+  case 'quick-setup-back':state.quickPending=null;state.quickResultOpen=false;state.quickCreate=true;render();break;
   case 'quick-result-close':state.quickResultOpen=false;render();break;
   case 'duel-draw':{
     const session=state.quickMatches.find(q=>q.id===state.quickSessionId);
@@ -1337,7 +1702,12 @@ async function handleAction(action,el){
   case 'quick-turn-end':await runBusy(async()=>{await adapter.changeQuickMatch(state.groupId,state.quickSessionId,state.user.uid,'end');toast('已自動切換到另一位玩家的回合。')});break;
   case 'quick-pause':await runBusy(async()=>{await adapter.changeQuickMatch(state.groupId,state.quickSessionId,state.user.uid,'pause');state.quickResultOpen=false;toast('計時已暫停，不會累計倒數及回合時間。')});break;
   case 'quick-resume':await runBusy(async()=>{await adapter.changeQuickMatch(state.groupId,state.quickSessionId,state.user.uid,'resume');toast('已恢復計時。')});break;
-  case 'deck-detail':openModal('deck-detail',{id:el.dataset.id,settingsOpen:false});break;
+  case 'player-decks':openModal('player-decks',{id:el.dataset.id});break;
+  case 'deck-detail':
+    openModal('deck-detail',{id:el.dataset.id,settingsOpen:false,labels:new Map()});
+    void resolveOpponentNames(state.draft);break;
+  case 'deck-matchups':
+    openModal('deck-matchups',{id:state.draft.id,labels:state.draft.labels,sort:'games',search:''});break;
   case 'deck-settings':state.draft.settingsOpen=!state.draft.settingsOpen;render();break;
   case 'deck-edit-from-detail':{const d=deck(el.dataset.id);if(d&&d.ownerUid===state.user.uid)await newDeck(d);break;}
   case 'turn-stats':openModal('turn-stats');break;
@@ -1351,6 +1721,7 @@ async function handleAction(action,el){
       if(el.dataset.id===state.user?.uid)await ensureMyCardLoaded();
       const fetchCard=el.dataset.id===state.user?.uid?Promise.resolve(state.myCard):adapter.getPlayerCard(el.dataset.id);
       const results=await Promise.allSettled([fetchCard,requestPlayerDecks(el.dataset.id)]);
+      if(state.modal!=='player'||state.draft.id!==el.dataset.id)break;
       if(results[0].status==='fulfilled')state.playerCard=results[0].value;
       else throw results[0].reason;
       render();
@@ -1359,7 +1730,8 @@ async function handleAction(action,el){
   }
   case 'share-invite':if(isPersonal()){toast('個人戰團不需邀請對方。請直接選擇「訪客玩家」登錄戰績。');break;}openModal('invite');break;
   case 'copy-invite':await navigator.clipboard.writeText(inviteUrl());toast('邀請連結已複製！');break;
-  case 'close-modal':case 'backdrop':state.modal=null;render();break;
+  case 'close-dialogs':closeDialogs();render();break;
+  case 'modal-back':case 'close-modal':case 'backdrop':backModal();break;
   case 'pick-deck-color':state.draft.color=el.dataset.color;render();break;
   case 'pick-winner':state.draft.winner=el.dataset.winner==='A'?state.draft.playerA:state.draft.playerB;render();break;
   }
@@ -1368,18 +1740,25 @@ app.addEventListener('click',event=>{
   const choice=event.target.closest('[data-deck-choice]');
   if(choice){
     const combo=choice.closest('.deck-combo'),side=choice.dataset.side,id=choice.dataset.deckChoice;
-    const selected=state.decks.find(d=>d.id===id&&d.active!==false);
+    const draft=inMatchForm()?state.draft:state.quickDraft;
+    const original=inMatchForm()&&draft.original?.['deck'+side]===id&&draft.original['player'+side]===draft['player'+side];
+    const selected=state.decks.find(d=>d.id===id&&d.ownerUid===draft['player'+side]&&(d.active!==false||original))
+      ||(original?{name:'原牌組 · '+shortId(id)}:null);
     const hidden=combo?.querySelector('input[type="hidden"]'),search=combo?.querySelector('.deck-combo-input');
     if(selected&&hidden&&search){
       hidden.value=id;search.value=`${selected.name} · ${colorOf(selected.color).name}`;
-      const draft=state.modal==='match'||state.modal==='match-edit'?state.draft:state.quickDraft;
+      delete draft['query'+side];
+      for(const option of combo.querySelectorAll('[data-deck-choice]')){
+        const current=option.dataset.deckChoice===id;
+        option.classList.toggle('selected',current);option.setAttribute('aria-selected',String(current));
+      }
       draft['deck'+side]=id;closeDeckCombos();
       if(state.tab==='quick'&&state.quickCreate&&!state.modal)render();
     }
     return;
   }
   if(!event.target.closest('.deck-combo'))closeDeckCombos();
-  const tab=event.target.closest('[data-tab]');if(tab){state.tab=tab.dataset.tab;state.modal=null;if(state.tab==='quick'){state.quickCreate=true;state.quickSessionId='';state.quickPending=null;state.quickResultOpen=false;ensureQuickDraft();}
+  const tab=event.target.closest('[data-tab]');if(tab){state.tab=tab.dataset.tab;closeDialogs();if(state.tab==='quick'){state.quickCreate=true;state.quickSessionId='';state.quickPending=null;state.quickResultOpen=false;ensureQuickDraft();}
    if(state.tab==='profile'){
      if(!state.historyStarted){
        if(historyStartTimer){clearTimeout(historyStartTimer);historyStartTimer=null;}
@@ -1391,20 +1770,47 @@ app.addEventListener('click',event=>{
    if(state.tab==='decks'&&typeof adapter.migrateLegacyDecksOnDemand==='function')
      void adapter.migrateLegacyDecksOnDemand(state.user.uid,state.groupIds);
    if(state.tab==='quick'&&state.quickCreate){loadPlayerDecksSoon(state.quickDraft.playerA);loadPlayerDecksSoon(state.quickDraft.playerB);}
-   render();return}
+   render();window.scrollTo({top:0,behavior:'instant'});return}
   const colorFilter=event.target.closest('[data-color-filter]');if(colorFilter){state.filter=colorFilter.dataset.colorFilter;render();return}
   const act=event.target.closest('[data-action]');if(!act)return;
   if(act.dataset.action==='backdrop'&&event.target!==act)return;
   if(event.target.closest('.modal')&&act.dataset.action==='backdrop')return;
   handleAction(act.dataset.action,act).catch(err=>toast(readableError(err),true));
 });
+function inspectTrend(event){
+ const plot=event.target.closest('#trend-plot');
+ if(!plot||!activeChart)return;
+ const {left,width}=plot.getBoundingClientRect();
+ const {times,x}=activeChart;
+ const position=100*(event.clientX-left)/width;
+ let lo=0,hi=times.length-1;
+ while(lo<hi){
+   const mid=Math.floor((lo+hi)/2);
+   if(position<(x(times[mid])+x(times[mid+1]))/2)hi=mid;
+   else lo=mid+1;
+ }
+ selectChartIndex(plot,lo);
+}
+app.addEventListener('pointerdown',inspectTrend);
+app.addEventListener('pointermove',inspectTrend);
 app.addEventListener('focusin',event=>{
   const input=event.target.closest('.deck-combo-input');if(!input)return;
   const combo=input.closest('.deck-combo');closeDeckCombos(combo);filterDeckCombo(combo,'');
 });
+document.addEventListener('keydown',event=>{
+  if(event.key!=='Escape'||event.defaultPrevented||document.querySelector('.avatar-crop-overlay'))return;
+  if(state.modal)backModal();
+  else if(state.quickResultOpen&&!state.quickPending){state.quickResultOpen=false;render();}
+});
 app.addEventListener('keydown',event=>{
+  if(event.target.id==='trend-plot'&&activeChart){
+    const {index,times}=activeChart;
+    const next={ArrowLeft:index-1,ArrowRight:index+1,Home:0,End:times.length-1}[event.key];
+    if(Number.isInteger(next)){event.preventDefault();selectChartIndex(event.target,next);}
+    return;
+  }
   if(!event.target.matches('.deck-combo-input'))return;
-  if(event.key==='Escape'){closeDeckCombos();event.target.blur();}
+  if(event.key==='Escape'){event.preventDefault();closeDeckCombos();event.target.blur();}
   if(event.key==='ArrowDown'||event.key==='Enter'){
     const combo=event.target.closest('.deck-combo');
     const first=combo?.querySelector('.deck-combo-option:not([hidden])');
@@ -1427,8 +1833,16 @@ app.addEventListener('change',async event=>{
     state[target.id==='quick-history-from'?'quickHistoryFrom':'quickHistoryTo']=target.value;
     state.quickHistoryLimit=5;refreshQuickHistoryResults();return;
   }
+  if(target.dataset.trend){
+    const key=target.dataset.trend,t=state.trend;
+    if(key==='playerId'){chooseTrendPlayer(target.value);return;}
+    if(key==='metric'&&target.value==='total'){t.playerId='';t.deckId='';}
+    t[key]=target.value;render();return;
+  }
+  if(target.id==='matchup-sort'){state.draft.sort=target.value;render();return;}
   if(target.id==='deck-sort'){state.deckSort=target.value;render();return;}
-  if(target.id==='match-filter'||target.id==='match-from'||target.id==='match-to'){
+  if(['match-filter','match-from','match-to','match-duration'].includes(target.id)){
+    if(target.id==='match-duration')state.durationFilter=target.value;
     if(target.id==='match-filter')state.playerFilter=target.value;
     if(target.id==='match-from')state.matchFrom=target.value;
     if(target.id==='match-to')state.matchTo=target.value;
@@ -1481,30 +1895,49 @@ app.addEventListener('change',async event=>{
     render();return;
   }
   if(['match','match-edit'].includes(state.modal)&&target.name==='firstPlayer'){state.draft.firstPlayer=target.value;return;}
-  if(!['match','match-edit'].includes(state.modal))return;
+  if(!inMatchForm())return;
   const d=state.draft;
   if(target.name==='playerA'){
-    d.playerA=target.value;
-    if(d.playerB===d.playerA)d.playerB=state.players.find(p=>p.id!==d.playerA)?.id||'';
-    d.deckA=pickDeck(d.playerA);d.deckB=pickDeck(d.playerB);d.winner=d.playerA;if(d.firstPlayer&&![d.playerA,d.playerB].includes(d.firstPlayer))d.firstPlayer=d.playerA;render();loadPlayerDecksSoon(d.playerA);loadPlayerDecksSoon(d.playerB);
+    d.playerA=target.value;delete d.queryA;
+    if(d.playerB===d.playerA){
+      d.playerB=state.players.find(p=>p.id!==d.playerA)?.id||'';
+      delete d.queryB;d.deckB=pickDeck(d.playerB);
+    }
+    d.deckA=pickDeck(d.playerA);d.winner=d.playerA;if(d.firstPlayer&&![d.playerA,d.playerB].includes(d.firstPlayer))d.firstPlayer=d.playerA;render();loadPlayerDecksSoon(d.playerA);loadPlayerDecksSoon(d.playerB);
   }else if(target.name==='playerB'){
-    d.playerB=target.value;d.deckB=pickDeck(d.playerB);if(![d.playerA,d.playerB].includes(d.winner))d.winner=d.playerA;if(d.firstPlayer&&![d.playerA,d.playerB].includes(d.firstPlayer))d.firstPlayer=d.playerA;render();loadPlayerDecksSoon(d.playerB);
+    d.playerB=target.value;delete d.queryB;d.deckB=pickDeck(d.playerB);if(![d.playerA,d.playerB].includes(d.winner))d.winner=d.playerA;if(d.firstPlayer&&![d.playerA,d.playerB].includes(d.firstPlayer))d.firstPlayer=d.playerA;render();loadPlayerDecksSoon(d.playerB);
   }else if(target.name==='deckA'){d.deckA=target.value}
   else if(target.name==='deckB'){d.deckB=target.value}
   else if(target.name==='guestDeckColor'){d.guestDeck||=guestDefault();d.guestDeck.color=target.value}
 });
 app.addEventListener('input',event=>{
+  if(event.target.id==='matchup-search'){state.draft.search=event.target.value;filterMatchups();return;}
   if(event.target.id==='quick-history-search'){state.quickHistorySearch=event.target.value;state.quickHistoryLimit=5;refreshQuickHistoryResults();return;}
   if(event.target.matches('.deck-combo-input')){
     const combo=event.target.closest('.deck-combo'),side=event.target.dataset.deckSide;
     const hidden=combo?.querySelector('input[type="hidden"]');if(hidden)hidden.value='';
-    const draft=['match','match-edit'].includes(state.modal)?state.draft:state.quickDraft;
+    const draft=inMatchForm()?state.draft:state.quickDraft;
+    if(inMatchForm())draft['query'+side]=event.target.value;
     draft['deck'+side]='';filterDeckCombo(combo,event.target.value);
     const submit=combo?.closest('form')?.querySelector('button[type="submit"]');
-    if(submit&&state.tab==='quick'&&state.quickCreate)submit.disabled=true;
+    if(submit&&state.tab==='quick'&&state.quickCreate&&!state.modal)submit.disabled=true;
     return;
   }
-  if(['match','match-edit','match-edit-timed'].includes(state.modal)&&event.target.name==='note')state.draft.note=event.target.value;if(state.modal==='deck'&&event.target.name==='name')state.draft.name=event.target.value;if(event.target.name==='guestDeckName'){const d=state.modal==='match'?state.draft:state.quickDraft;d.guestDeck||=guestDefault();d.guestDeck.name=event.target.value;}});
+  const {name,value}=event.target;
+  if(inMatchForm()&&['note','playedAt','durationMinutes','durationSeconds'].includes(name))state.draft[name]=value;
+  if(state.modal==='deck'&&name==='name')state.draft.name=value;
+  if(name==='guestDeckName'){
+    const d=inMatchForm()?state.draft:state.quickDraft;
+    d.guestDeck||=guestDefault();d.guestDeck.name=value;
+  }
+});
+function battleChoices(d,fields){
+ const {playerA,playerB,winner}=d;
+ return {playerA,playerB,winner,
+   deckA:playerA===GUEST_PLAYER_ID?GUEST_DECK_ID:fields.deckA||'',
+   deckB:playerB===GUEST_PLAYER_ID?GUEST_DECK_ID:fields.deckB||'',
+   ...(isGuestMatch(d)?{guestDeck:{name:(fields.guestDeckName||'').trim(),color:fields.guestDeckColor||'OTHER'}}:{})};
+}
 app.addEventListener('submit',event=>{
   const form=event.target.closest('form[data-form]');if(!form)return;event.preventDefault();
   const fields=Object.fromEntries(new FormData(form));
@@ -1550,7 +1983,7 @@ app.addEventListener('submit',event=>{
       const side=deserializeTournamentRounds(t?.rounds)[round]?.[match];
       if(!t||t.createdBy!==state.user.uid||!side?.a||!side?.b||side.winner)throw new Error('這場賽程無法登錄。');
       const data={playerA:side.a,playerB:side.b,deckA:fields.deckA,deckB:fields.deckB,winner:fields.winner,firstPlayer:fields.firstPlayer,
-        round,match,playedAt:fields.playedAt,note:fields.note||''};
+        round,match,playedAt:fields.playedAt,durationMs:manualDuration(fields),note:fields.note||''};
       assertMatch(data,state.players,state.decks);
       parsePlayedAt(data.playedAt);
       await adapter.saveTournamentMatch(state.groupId,t.id,state.user.uid,data);
@@ -1590,7 +2023,7 @@ app.addEventListener('submit',event=>{
       if(state.quickPending){
         assertMatch({...state.quickPending,winner},state.players,state.decks,{allowGuest:isPersonal()});
         parsePlayedAt(fields.playedAt);
-        await adapter.addMatch(state.groupId,state.user.uid,{...state.quickPending,winner,firstPlayer:fields.firstPlayer,note,playedAt:fields.playedAt});
+        await adapter.addMatch(state.groupId,state.user.uid,{...state.quickPending,winner,firstPlayer:fields.firstPlayer,note,playedAt:fields.playedAt,durationMs:manualDuration(fields)});
       } else {
         const selected=state.quickMatches.find(x=>x.id===state.quickSessionId);
         if(!selected)throw new Error('找不到計時中的對戰，請重整頁面。');
@@ -1601,33 +2034,33 @@ app.addEventListener('submit',event=>{
       state.tab='matches';render();toast('對戰結果已儲存！');
       break;
     }
-    case 'edit-timed-match':{
-      const m=state.matches.find(x=>x.id===state.draft.id);
-      if(!m||!m.quickMatchId||m.status!=='active'||m.tournamentId)throw new Error('找不到可修改的計時對戰。');
-      await adapter.updateTimedMatch(state.groupId,m.id,state.draft.winner,fields.note||'');
-      openModal('match-detail',{id:m.id,settingsOpen:false});toast('計時對戰結果已更新。');break;
-    }
-    case 'edit-match':{
-      const m=state.matches.find(x=>x.id===state.draft.id);
-      if(!m||m.status!=='active'||m.tournamentId||m.quickMatchId)throw new Error('找不到可編輯的一般戰績。');
-      const d=state.draft;
-      const payload={playerA:d.playerA,playerB:d.playerB,
-        deckA:d.playerA===GUEST_PLAYER_ID?GUEST_DECK_ID:(fields.deckA||''),
-        deckB:d.playerB===GUEST_PLAYER_ID?GUEST_DECK_ID:(fields.deckB||''),
-        winner:d.winner,firstPlayer:fields.firstPlayer||'',playedAt:fields.playedAt,
-        note:fields.note||'',...(isGuestMatch(d)?{guestDeck:{name:(fields.guestDeckName||d.guestDeck?.name||'').trim(),color:fields.guestDeckColor||d.guestDeck?.color||'OTHER'}}:{})};
-      parsePlayedAt(payload.playedAt);
-      assertMatch(payload,state.players,state.decks,{allowGuest:isPersonal()});
-      await adapter.updateMatch(state.groupId,m.id,payload);
-      openModal('match-detail',{id:m.id,settingsOpen:false});toast('戰績已更新。');break;
-    }
+    case 'edit-tournament-match':
+    case 'edit-timed-match':
+    case 'edit-match':
     case 'new-match':{
-      const {guestDeck:_unused,...draft}=state.draft;
-      parsePlayedAt(fields.playedAt);
-      const payload={...draft,playedAt:fields.playedAt,firstPlayer:fields.firstPlayer,note:fields.note||'',deckA:draft.playerA===GUEST_PLAYER_ID?GUEST_DECK_ID:fields.deckA||'',deckB:draft.playerB===GUEST_PLAYER_ID?GUEST_DECK_ID:fields.deckB||'',
-        ...(isGuestMatch(draft)?{guestDeck:{name:(fields.guestDeckName||state.draft.guestDeck?.name||'').trim(),color:fields.guestDeckColor||state.draft.guestDeck?.color||'OTHER'}}:{})};
-      assertMatch(payload,state.players,state.decks,{allowGuest:isPersonal()});
-      await adapter.addMatch(state.groupId,state.user.uid,payload);state.modal=null;state.tab='matches';render();toast('成功登錄一場對戰！');break;
+      const d=state.draft,kind=form.dataset.form;
+      const m=kind==='new-match'?null:state.matches.find(x=>x.id===d.id);
+      if(kind!=='new-match'&&m?.status!=='active')throw new Error('找不到可編輯的戰績。');
+      const payload=battleChoices(d,fields);
+      assertMatch(payload,state.players,state.decks,{allowGuest:isPersonal(),original:m});
+      if(kind==='edit-timed-match'){
+        await adapter.updateTimedMatch(state.groupId,m.id,{...payload,note:fields.note||''});
+      }else{
+        payload.durationMs=manualDuration(fields);
+        if(kind==='edit-tournament-match'){
+          await adapter.updateTournamentDecks(state.groupId,m.id,payload);
+        }else{
+          parsePlayedAt(fields.playedAt);
+          Object.assign(payload,{playedAt:fields.playedAt,firstPlayer:fields.firstPlayer||'',note:fields.note||''});
+          if(kind==='new-match'){
+            await adapter.addMatch(state.groupId,state.user.uid,payload);
+            closeDialogs();state.tab='matches';render();toast('成功登錄一場對戰！');break;
+          }
+          await adapter.updateMatch(state.groupId,m.id,payload);
+        }
+      }
+      if(state.draft===d)backModal(true);
+      toast('戰績已更新。');break;
     }
     case 'save-deck':{
       const data={...state.draft,name:fields.name.trim(),ownerUid:state.user.uid};
@@ -1635,7 +2068,9 @@ app.addEventListener('submit',event=>{
       if(!COLORS.some(c=>c.id===data.color))throw new Error('請選擇有效的牌組顏色。');
       if(data.ownerUid!==state.user.uid)throw new Error('只能在自己的帳號下管理牌組。');
       if(data.id)await adapter.updateDeck(state.groupId,data.id,data);else await adapter.addDeck(state.groupId,state.user.uid,data);
-      state.modal=null;state.tab='decks';render();toast('牌組已儲存！');break;
+      if(state.modalStack.length)backModal(true);
+      else {closeDialogs();state.tab='decks';render();}
+      toast('牌組已儲存！');break;
     }
     case 'ask-rule':{
       const question=(fields.question||'').trim();if(question.length<6)throw new Error('請輸入完整問題。');
@@ -1651,13 +2086,13 @@ async function init(){
   if(watchId){
     if(!/^[a-zA-Z0-9_-]{12,80}$/.test(watchId)){state.publicWatchError='觀賽連結格式不正確。';publicWatchPage();return;}
     try{
-      adapter=configured?(await import('./firebase-adapter.js?v=2.9.3')).firebaseAdapter:demoAdapter;
+      adapter=configured?(await import('./firebase-adapter.js?v=2.10.0')).firebaseAdapter:demoAdapter;
       adapter.subscribePublicTournament(watchId,t=>{state.publicTournament=t;state.publicWatchError=t?'':'找不到賽事或公開資料尚未建立。';publicWatchPage();},err=>{state.publicWatchError=readableError(err);publicWatchPage();});
       publicWatchPage();return;
     }catch(err){state.publicWatchError=readableError(err);publicWatchPage();return;}
   }
   if(!configured){adapter=demoAdapter;state.user=null;authPage();return}
-  try{const mod=await import('./firebase-adapter.js?v=2.9.3');adapter=mod.firebaseAdapter;adapter.onAuth(afterAuth);}
+  try{const mod=await import('./firebase-adapter.js?v=2.10.0');adapter=mod.firebaseAdapter;adapter.onAuth(afterAuth);}
   catch(error){console.error(error);app.innerHTML=`<div class="intro-box"><h2>Firebase 初始化失敗</h2><p>${e(readableError(error))}</p><p>請檢查 firebase-config.js 的專案設定，並確認已啟用 Authentication 與 Firestore。</p></div>`;}
 }
 init();

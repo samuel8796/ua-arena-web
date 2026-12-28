@@ -26,7 +26,6 @@ test('最常用牌組與勝場統計正確',()=>{
   const s=computeStats(people,decks,matches).players.find(p=>p.id==='a');assert.equal(s.favorite.name,'紫牌');assert.equal(s.mostWins.wins,1);
 });
 test('AI Prompt 限定 UA 避免混用其他 TCG',()=>assert.ok(RULE_SYSTEM_PROMPT.includes('UNION ARENA')&&RULE_SYSTEM_PROMPT.includes('不得混用')));
-console.log(`\n${pass} tests passed.`);
 import { QUICK_MATCH_LIMIT_MS, createQuickMatch, changeQuickMatch, quickClock, quickMatchResult, mmss } from './quick-core.mjs';
 const origin = 1_750_000_000_000;
 const makeQuick=()=>({...createQuickMatch({playerA:'a',playerB:'b',deckA:'d1',deckB:'d2'},'c',origin),
@@ -465,7 +464,7 @@ test('v1.7.1 手機牌組圖片完整填滿容器、不留上下黑邊',()=>{
  assert.ok(css.includes('min-height:100%;'));
  assert.ok(css.includes('object-fit:cover;'));
  assert.ok(css.includes('height:clamp(132px,38vw,170px);'));
- assert.ok(html.includes('href="./styles.css?v=2.9.3"'));
+ assert.ok(html.includes('href="./styles.css?v=2.10.0"'));
 });
 
 import {avatarCropGeometry,avatarSourceCrop} from './avatar-crop-core.mjs';
@@ -509,8 +508,8 @@ test('v1.8 圓形預覽需確認才保存，取消不寫入，支援手機雙指
   assert.ok(ui.includes("document.body.style.overflow=previousOverflow"));
   assert.ok(ui.includes('URL.revokeObjectURL(url)'));
   assert.ok(css.includes('touch-action:none'));
-  assert.ok(html.includes('styles.css?v=2.9.3'));
-  assert.ok(html.includes('app.js?v=2.9.3'));
+  assert.ok(html.includes('styles.css?v=2.10.0'));
+  assert.ok(html.includes('app.js?v=2.10.0'));
   assert.ok(wf.includes('avatar-crop-ui.mjs avatar-crop-core.mjs'));
 });
 
@@ -876,8 +875,8 @@ test('v2.3 戰績詳情右上設定允許範圍內的編輯與撤銷',()=>{
  assert.ok(app.includes('data-action="void-match"'));
  assert.ok(!app.includes('撤銷這場戰績（雙方皆可）'));
  assert.ok(adapter.includes("async updateMatch(gid,id,m)"));
- assert.ok(adapter.includes("async updateTimedMatch(gid,id,winner,note)"));
- assert.ok(rules.includes(".hasOnly(['winner','note'])"));
+ assert.ok(adapter.includes("async updateTimedMatch(gid,id,m)"));
+ assert.ok(rules.includes(".hasOnly(['winner','note','deckA','deckB','guestDeck'])"));
  assert.ok(rules.includes("!('tournamentId' in resource.data)"));
 });
 
@@ -1236,3 +1235,175 @@ test('Quick Match 預設新對戰，並以選取的 ID 顯示計時，避免多�
   assert.ok(!app.includes("active[0]:null"));
   assert.ok(!app.includes("if(live){state.quickSessionId=live.id;state.quickCreate=false;}"));
 });
+
+// v2.10 – historical durations, deck pairings, group and individual trends.
+import {battleTrends,trendDeckKey,manualDuration,matchDurationMs,periodStart,dayStartMs,taipeiDate} from './core.mjs';
+
+const played=(date,overrides={})=>({...matches[0],playedAt:Date.parse(date+'+08:00'),...overrides});
+const seriesGames=[
+  played('2026-12-12T20:01',{winner:'b',durationMs:1200000,firstPlayer:'a'}),
+  played('2026-12-10T23:59',{timing:{enabled:true,elapsedMs:600000},firstPlayer:'b'}),
+  played('2026-12-11T00:01',{...matches[2],playerA:'b',playerB:'a',deckB:'d1',deckA:'d2'}),
+  played('2026-12-11T00:35',{deckA:'d4',durationMs:900000}),
+  played('2026-12-11T00:37',{status:'void',durationMs:120000}),
+];
+
+test('時長可留白或輸入分秒，零值、負值、非整數和超出範圍會被拒絕',()=>{
+  assert.equal(manualDuration({}),null);
+  assert.equal(manualDuration({durationMinutes:'22',durationSeconds:'07'}),1327000);
+  assert.equal(manualDuration({durationSeconds:'1'}),1000);
+  assert.equal(manualDuration({durationMinutes:'1440'}),86400000);
+  for(const [durationMinutes,durationSeconds] of [[0,0],[-1,0],[1,60],[1,0.2],[0,-1],[1440,1],['abc',0]])
+    assert.throws(()=>manualDuration({durationMinutes,durationSeconds}));
+});
+test('計時場次取扣除暫停後的總耗時，不使用回合加總或手填時長',()=>{
+  assert.equal(matchDurationMs({timing:{enabled:true,elapsedMs:60001,playerAMs:5000,playerBMs:5000},durationMs:4000}),60001);
+  assert.equal(matchDurationMs({timing:{enabled:true,elapsedMs:0}}),0);
+  assert.equal(matchDurationMs({}),null);
+  assert.equal(matchDurationMs({durationMs:-1}),null);
+});
+test('時長篩選含 10、20、30 分鐘邊界，且可和玩家、日期條件同時使用',()=>{
+  const samples=[599999,600000,1199999,1200000,1799999,1800000,null].map(durationMs=>({durationMs}));
+  for(const [duration,count] of Object.entries({short:1,medium:2,long:2,overtime:1,known:6,unknown:1})){
+    assert.equal(filterMatches(samples,{duration}).length,count);
+  }
+  assert.equal(filterMatches(seriesGames,{duration:'unknown',playerId:'a',from:'2026-12-11',to:'2026-12-11'}).length,1);
+  assert.equal(filterMatches(seriesGames,{duration:'medium',playerId:'c'}).length,0);
+});
+test('以台北時間跨午夜、週一及跨月分段，舊資料回退到登錄時間',()=>{
+  const ms=Date.parse('2026-11-30T16:12:34Z');
+  assert.equal(taipeiDate(ms),'2026-12-01');
+  assert.equal(periodStart(ms,'hour'),dayStartMs('2026-12-01'));
+  assert.equal(periodStart(ms,'day'),dayStartMs('2026-12-01'));
+  assert.equal(periodStart(ms,'week'),dayStartMs('2026-11-30'));
+  assert.equal(periodStart(ms,'month'),dayStartMs('2026-12-01'));
+  const legacy={...matches[0],createdAt:{seconds:Math.floor(ms/1000)}};
+  assert.equal(battleTrends([legacy],people,{from:'2026-12-01',to:'2026-12-01'}).games,1);
+  assert.equal(battleTrends([legacy],people,{to:'2026-11-30'}).games,0);
+});
+test('全團每場只算一次，個人雙方各自累計勝率，排除撤銷與無效勝者',()=>{
+  const all=battleTrends([...seriesGames,played('2026-12-13T12:00',{winner:'c'})],people);
+  assert.equal(all.games,4);
+  assert.equal(all.rows.length,2);
+  assert.equal(all.rows.reduce((sum,row)=>sum+row.games,0),8);
+  const a=all.rows.find(r=>r.id==='a'),b=all.rows.find(r=>r.id==='b');
+  assert.deepEqual(a.points.map(p=>p.value),[100,200/3,50]);
+  assert.deepEqual(b.points.map(p=>p.value),[0,100/3,50]);
+  assert.equal(a.first,1);assert.equal(a.secondWins,1);
+  assert.equal(a.timed,3);assert.equal(a.average,900000);assert.equal(all.average,900000);
+  assert.deepEqual(a.recent,[1,0,1,0]);
+  assert.equal(a.change,null);
+  const total=battleTrends(seriesGames,people,{metric:'total'});
+  assert.equal(total.series.length,1);
+  assert.deepEqual(total.series[0].points.map(p=>p.value),[1,3,4]);
+});
+test('切換期間、時段和指標，可重設累計基準並區分未記錄時長',()=>{
+  const points=opts=>battleTrends(seriesGames,people,{playerId:'a',...opts}).rows[0].points.map(p=>p.value);
+  assert.deepEqual(points({metric:'games',cumulative:false}),[1,2,1]);
+  assert.deepEqual(points({metric:'wins'}),[1,2,2]);
+  assert.deepEqual(points({metric:'rate',cumulative:false}),[100,50,0]);
+  assert.deepEqual(points({metric:'rate',from:'2026-12-11'}),[50,100/3]);
+  assert.deepEqual(points({metric:'games',interval:'month'}),[4]);
+  assert.deepEqual(points({metric:'average',deckId:'d1'}),[600000,900000]);
+  assert.deepEqual(points({metric:'average',deckId:'d1',cumulative:false}),[600000,1200000]);
+  assert.equal(battleTrends(seriesGames,people,{from:'2026-12-13'}).games,0);
+});
+test('指定牌組只統計該玩家確實使用的場次，不受 A、B 位置影響',()=>{
+  const stats=battleTrends(seriesGames,people,{playerId:'a',deckId:'d1'});
+  assert.equal(stats.games,3);
+  assert.equal(stats.rows[0].wins,1);assert.equal(stats.rows[0].losses,2);
+  assert.equal(stats.rows[0].rate,100/3);
+  assert.equal(battleTrends(seriesGames,people,{playerId:'b',deckId:'d1'}).games,0);
+});
+test('近況按對戰時間排序，只比較最近五場與前五場',()=>{
+  const list=Array.from({length:12},(_,i)=>({...matches[0],playedAt:origin+i*60000,winner:i>=7?'a':'b'})).reverse();
+  const row=battleTrends(list,people,{playerId:'a'}).rows[0];
+  assert.equal(row.change,100);
+  assert.equal(row.recent.length,10);
+  assert.equal(battleTrends(list,people,{playerId:'b'}).rows[0].change,-100);
+  assert.equal(battleTrends(list.slice(0,9),people,{playerId:'a'}).rows[0].change,null);
+});
+test('牌組對戰清單依對手、牌組分組，同名異色訪客不合併，總和可回推詳細戰績',()=>{
+  const a={...guestPayload,status:'active',createdAt:origin};
+  const b={...a,guestDeck:{...a.guestDeck,color:'BLUE'},winner:GUEST_PLAYER_ID};
+  const group=[...seriesGames,a,a,b,{...a,status:'void'},played('2026-12-12T19:00',{playerB:'c',deckB:'d3',winner:'c'})];
+  const info=deckDetailStats('a','d1',group,people,decks);
+  assert.equal(info.matchups.length,4);
+  assert.equal(info.matchups[0].playerName,'Ben');assert.equal(info.matchups[0].deckName,'紅牌');
+  assert.equal(info.matchups[0].wins,1);assert.equal(info.matchups[0].losses,2);assert.equal(info.matchups[0].rate,33);
+  for(const key of ['games','wins','losses'])assert.equal(info.matchups.reduce((n,d)=>n+d[key],0),info[key]);
+  assert.equal(info.matchups.filter(d=>d.playerId===GUEST_PLAYER_ID).length,2);
+  assert.equal(battleTrends(group,guestPeople,{playerId:GUEST_PLAYER_ID,deckId:trendDeckKey(b,GUEST_PLAYER_ID)}).games,1);
+  assert.equal(deckDetailStats('c','none',group,people,decks).matchups.length,0);
+});
+test('修正戰績允許保留原封存牌組，但不可改選其他封存牌組或別人的牌組',()=>{
+  const original=matches[0];
+  const ds=[{...decks[0],active:false},decks[1],{...decks[1],id:'d5'},{...decks[0],id:'d6',active:false}];
+  assert.ok(assertMatch({...original,deckB:'d5'},people,ds,{original}));
+  assert.throws(()=>assertMatch(original,people,ds));
+  assert.throws(()=>assertMatch({...original,deckA:'d6'},people,ds,{original}));
+  assert.throws(()=>assertMatch({...original,deckA:'d5'},people,ds,{original}));
+  assert.throws(()=>assertMatch({...original,deckB:'d1'},people,ds,{original}));
+});
+test('對戰修改只開放指定欄位，計時紀錄不可寫入手動時長，賽程勝負維持鎖定',()=>{
+  const rules=securityRules.slice(securityRules.indexOf('match /matches/{matchId}'));
+  assert.ok(securityRules.includes("!('quickMatchId' in d) && d.durationMs is int"));
+  assert.ok(securityRules.includes('activeDeck(gid,d.deckA,d.playerA)'));
+  assert.ok(securityRules.includes('activeDeck(gid,d.deckB,d.playerB)'));
+  assert.ok(rules.includes("hasOnly(['winner','note','deckA','deckB','guestDeck'])"));
+  assert.ok(rules.includes("hasOnly(['deckA','deckB','durationMs'])"));
+  assert.equal(rules.match(/validDeckCorrection\(gid,request.resource.data,resource.data\)/g)?.length,3);
+  assert.equal(rules.match(/validDuration\(request.resource.data\)/g)?.length,3);
+});
+
+// Exercise the persisted result and its linked session/bracket in an isolated demo store.
+async function testDemoEdits(){
+  const originalStorage=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+  let saved='';
+  const storage={getItem:()=>saved,setItem:(_,value)=>{saved=value}};
+  Object.defineProperty(globalThis,'localStorage',{configurable:true,value:storage});
+  try{
+    const {demoAdapter:db}=await import('./demo-adapter.js');
+    const uid='demo-user',other='friend-1',gid='demo';
+    const base={playerA:uid,playerB:other,deckA:'d1',deckB:'d2',winner:uid};
+    const q=await db.createQuickMatch(gid,uid,base);
+    for(const step of ['draw','choose','start','end'])await db.changeQuickMatch(gid,q,uid,step,uid);
+    await db.finishQuickMatch(gid,q,uid,uid,'');
+    const before=JSON.parse(saved);
+    const record=before.matches.find(m=>m.quickMatchId===q);
+    await db.addDeck(gid,uid,{ownerUid:uid,name:'新牌組',color:'BLUE'});
+    const nextDeck=JSON.parse(saved).decks.at(-1).id;
+    await db.updateTimedMatch(gid,record.id,{...base,deckA:nextDeck,winner:other,note:'更正',
+      firstPlayer:other,playedAt:0,timing:{},durationMs:9999});
+    const after=JSON.parse(saved);
+    test('計時戰績可改牌組和勝者，原始計時、先後攻和回合不會改寫',()=>{
+      assert.deepEqual(after.matches.find(m=>m.id===record.id),{...record,deckA:nextDeck,winner:other,note:'更正'});
+      assert.deepEqual(after.quickMatches,before.quickMatches);
+    });
+    await assert.rejects(db.updateTimedMatch(gid,record.id,{...base,playerB:uid}));
+    await db.voidMatch(gid,record.id);
+    await assert.rejects(db.updateTimedMatch(gid,record.id,base));
+    const playedAt='2025-12-01T12:30';
+    const tour=await db.createTournament(gid,uid,'測試盃','','Samuel',playedAt,'swiss');
+    for(const who of [uid,other])await db.changeTournament(gid,tour,uid,'add',who);
+    await db.changeTournament(gid,tour,uid,'start');
+    const pair=JSON.parse(saved).tournaments[0].rounds[0][0];
+    const choices={playerA:pair.a,playerB:pair.b,deckA:pair.a===uid?'d1':'d2',deckB:pair.b===uid?'d1':'d2'};
+    await db.saveTournamentMatch(gid,tour,uid,{...choices,round:0,match:0,winner:uid,firstPlayer:uid,playedAt,durationMs:960000});
+    const event=JSON.parse(saved);
+    const original=event.matches.find(m=>m.tournamentId===tour);
+    const key=pair.a===uid?'deckA':'deckB';
+    await db.updateTournamentDecks(gid,original.id,{...choices,[key]:nextDeck,winner:other,durationMs:1500000});
+    const updated=JSON.parse(saved);
+    test('正式錦標賽對戰可更正牌組與時長，賽事勝者與原賽程不變',()=>{
+      assert.equal(original.durationMs,960000);
+      assert.deepEqual(updated.tournaments,event.tournaments);
+      assert.deepEqual(updated.matches.find(m=>m.tournamentId===tour),{...original,[key]:nextDeck,durationMs:1500000});
+    });
+  }finally{
+    if(originalStorage)Object.defineProperty(globalThis,'localStorage',originalStorage);
+    else delete globalThis.localStorage;
+  }
+}
+await testDemoEdits();
+console.log(`\n${pass} tests passed.`);

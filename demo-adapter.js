@@ -1,5 +1,5 @@
 import { createQuickMatch, changeQuickMatch, quickMatchResult } from './quick-core.mjs?v=2.6';
-import { personalGroupId, personalGroupName, parsePlayedAt } from './core.mjs?v=2.10.0';
+import { personalGroupId, personalGroupName, parsePlayedAt } from './core.mjs?v=2.11.0';
 import { addTournamentEntrant, addTournamentGuest, removeTournamentEntrant, startTournament, recordTournamentWinner, publicTournamentSnapshot, deserializeTournamentRounds } from './tournament-core.mjs?v=2.1';
 const K='ua-arena-demo-v1-1';
 const SAMPLE_IMAGE='';

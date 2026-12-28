@@ -2,8 +2,8 @@ import { firebaseConfig, aiSettings } from './firebase-config.js';
 import {chooseAvatarCrop} from './avatar-crop-ui.mjs?v=2.4';
 import {chooseWideCrop} from './wide-crop-ui.mjs?v=2.4';
 import {prepareImageSource} from './image-source.mjs?v=2.4';
-import { COLORS, colorOf, safeText as e, shortId, formatDate, assertMatch, computeStats, aggregatePersonalStats, aggregateDeckWinRates, filterMatches, filteredMatchStats, matchDurationMs, manualDuration, dayStartMs, taipeiDate, trendDeckKey, battleTrends, matchTimeMs, matchDateValue, parsePlayedAt, sideRecordStats, deckDetailStats, topDecksByWinRate, sortDeckLibrary, playerWinStreak, streakTier, resolvePlayerDeckSelection, GUEST_PLAYER_ID, GUEST_DECK_ID, guestPlayer, personalGroupId, isGuestMatch, guestDeckLabel } from './core.mjs?v=2.10.0';
-import { demoAdapter } from './demo-adapter.js?v=2.10.0';
+import { COLORS, colorOf, safeText as e, shortId, formatDate, assertMatch, computeStats, aggregatePersonalStats, aggregateDeckWinRates, filterMatches, filteredMatchStats, matchDurationMs, manualDuration, dayStartMs, taipeiDate, trendDeckKey, battleTrends, dailyChampionships, trendViewport, nearestTrendIndex, MAX_TREND_ZOOM, matchTimeMs, matchDateValue, parsePlayedAt, sideRecordStats, deckDetailStats, topDecksByWinRate, sortDeckLibrary, playerWinStreak, streakTier, resolvePlayerDeckSelection, GUEST_PLAYER_ID, GUEST_DECK_ID, guestPlayer, personalGroupId, isGuestMatch, guestDeckLabel } from './core.mjs?v=2.11.0';
+import { demoAdapter } from './demo-adapter.js?v=2.11.0';
 import { QUICK_MATCH_LIMIT_MS, quickClock, mmss } from './quick-core.mjs?v=2.6';
 import { progressionFromMatches, levelFromExperience, highestStreakAcrossGroups, unlockedStreakFrames, validFrameChoice, levelFrameFor, LEVEL_FRAME_THRESHOLDS, STREAK_FRAME_TIERS } from './progression.mjs?v=2.8.1';
 import { deserializeTournamentRounds, tournamentPodium, tournamentPlacement, tournamentMedals, publicTournamentSnapshot, swissStandings, swissRoundLimit, isTournamentGuest } from './tournament-core.mjs?v=2.1';
@@ -15,7 +15,7 @@ const app=$('#app');
 const configured=Boolean(firebaseConfig.apiKey && firebaseConfig.projectId && firebaseConfig.appId);
 const params=new URLSearchParams(location.search);
 let adapter=null, unsub=()=>{}, historyUnsub=()=>{}, personalTournamentUnsub=()=>{}, tournamentRequestUnsub=()=>{}, toastTimer;
-const defaultTrend=()=>({metric:'rate',interval:'day',cumulative:true,playerId:'',deckId:'',from:'',to:''});
+const defaultTrend=()=>({metric:'rate',interval:'day',cumulative:true,playerId:'',deckId:'',from:'',to:'',minGames:1,dayPage:0});
 const state={trend:defaultTrend(),durationFilter:'',modalStack:[],user:null,profile:{},personalHistory:{},historyReady:false,personalTournaments:{},tournamentHistoryReady:false,tournamentHistoryRequested:false,historyStarted:false,myCard:null,playerCard:null,groupDetails:{},tournaments:[],tournamentRequests:[],myTournamentRequest:false,tournamentId:'',publicTournament:null,publicWatchError:'',groupId:'',groupIds:[],group:null,players:[],decks:[],matches:[],tab:'overview',modal:null,draft:{},filter:'ALL',deckSort:'rate',playerFilter:'',matchFrom:'',matchTo:'',inviteId:params.get('join')||'',authMode:'login',preview:false,rulesReply:'',rulesQuestion:'',rulesEdition:'繁體中文版',busy:false,quickMatches:[],quickSessionId:'',quickCreate:true,quickDraft:{},quickPending:null,quickResultOpen:false,quickHistorySearch:'',quickHistoryFrom:'',quickHistoryTo:'',quickHistoryLimit:5,rewardQueue:[],progressSyncing:false};
 const player=id=>state.players.find(x=>x.id===id);
 const playerName=id=>player(id)?.nickname||'未知玩家';
@@ -298,7 +298,75 @@ function trendToolbar(t){
   <label>結束日期<input type="date" data-trend="to" value="${e(t.to)}"></label>
  </div>`;
 }
+const DAYS_PER_PAGE=7;
+function dailyNames(rows){
+ return rows.slice(0,3).map(r=>e(r.name)).join('、')+(rows.length>3?` 等 ${rows.length} 人`:'');
+}
+function dailyBreakdown(day,open){
+ const {time,games,entries,champions}=day;
+ const title=champions.length?dailyNames(champions):'無人符合奪冠條件';
+ return `<details class="daily-detail" ${open?'open':''}>
+  <summary>
+   <time datetime="${taipeiDate(time)}">${periodLabel(time,'day')} <small>${n(games)} 場</small></time>
+   <span>${champions.length>1?'<small>並列</small> ':''}${title}</span>
+   <b>${trendRate(champions[0]?.rate)}</b>
+  </summary>
+  <ul>${entries.map(r=>`<li class="${r.champion?'champion':''}">
+   <div>${e(r.name)}${r.champion?`<small>${champions.length>1?'並列冠軍':'冠軍'}</small>`:!r.qualified?'<small>未達門檻</small>':''}</div>
+   <span>${n(r.wins)} 勝 ${n(r.losses)} 敗</span>
+   <i aria-hidden="true" style="--rate:${r.rate}%"></i><b>${trendRate(r.rate)}</b>
+  </li>`).join('')}</ul>
+ </details>`;
+}
+function dailyResults(t,daily=dailyChampionships(state.matches,state.players,t)){
+ const {days,rows,leaders,awardedDays,sharedDays}=daily;
+ const pages=Math.ceil(days.length/DAYS_PER_PAGE);
+ const page=t.dayPage=Math.max(0,Math.min(t.dayPage,pages-1));
+ const first=page*DAYS_PER_PAGE;
+ const tied=leaders.length>1;
+ const selected=rows.find(r=>r.id===t.playerId);
+ return `<div class="daily-highlight">
+  <div class="daily-badge" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M3 6l5 4 4-7 4 7 5-4-2 11H5zM6 21h12"/></svg></div>
+  <div><span>${tied?'分期冠軍次數並列第一':'分期冠軍次數最多'}</span><strong>${leaders.length?dailyNames(leaders):'尚無符合條件的冠軍'}</strong></div>
+  ${leaders.length?`<b>${tied?'各 ':''}<em>${n(leaders[0].titles)}</em> 次</b>`:''}
+ </div>
+ <p class="daily-summary">共 ${n(days.length)} 個對戰日，${n(awardedDays)} 天產生冠軍，其中 ${n(sharedDays)} 天並列。${selected?`${e(selected.name)} 出賽 ${n(selected.days)} 天，奪冠 ${n(selected.titles)} 次。`:''}</p>
+ <div class="table-wrap"><table class="daily-ranks" aria-label="區間內每日冠軍次數排行">
+  <thead><tr><th>玩家</th><th>奪冠次數</th><th>獨得</th><th>並列</th><th>達標 / 出賽日</th><th>奪冠率</th></tr></thead>
+  <tbody>${rows.map(r=>`<tr class="${r===selected?'daily-selected':''}">
+   <th scope="row">${e(r.name)}</th><td><b>${n(r.titles)}</b></td>
+   <td>${n(r.solo)}</td><td>${n(r.shared)}</td><td>${n(r.qualified)} / ${n(r.days)}</td>
+   <td>${trendRate(r.qualified?r.titles*100/r.qualified:null)}</td>
+  </tr>`).join('')}</tbody>
+ </table></div>
+ <p class="hint">奪冠率 ＝ 奪冠次數 ÷ 達標日數。達到當日場次門檻且至少一勝才可奪冠，勝率相同時並列，各計一次。${rows.some(r=>r.id===GUEST_PLAYER_ID)?'訪客沿用戰團的「訪客玩家」合併計算。':''}</p>
+ <div class="daily-pages"><h4>每日戰績</h4>${pages>1?`<div>
+  <button type="button" data-action="trend-days" data-step="-1" aria-label="較新的對戰日" ${page===0?'disabled':''}>‹</button>
+  <span aria-live="polite">${page+1} / ${pages}</span>
+  <button type="button" data-action="trend-days" data-step="1" aria-label="較早的對戰日" ${page===pages-1?'disabled':''}>›</button>
+ </div>`:''}</div>
+ <p class="hint">點日期展開，查看各玩家當日勝率與勝敗場數。</p>
+ ${days.slice(first,first+DAYS_PER_PAGE).map((day,i)=>dailyBreakdown(day,i===0)).join('')}`;
+}
+function dailyAnalysis(t,daily){
+ return `<section class="daily-analysis">
+  <div class="daily-head"><h3>每日分期勝率</h3>
+   <label>每日門檻<select id="daily-min-games">${optionsFor([1,2,3,5].map(k=>[String(k),`至少 ${k} 場`]),String(t.minGames))}</select></label>
+  </div>
+  <p class="hint">依所選日期統計全團所有牌組，每天按台北時間重新計算勝率。${t.playerId?'玩家與牌組篩選只影響上方分析。':''}</p>
+  <div id="daily-results">${dailyResults(t,daily)}</div>
+ </section>`;
+}
 function trendAnalysis(data,t){
+ if(!data.games&&!t.playerId)return '';
+ const daily=dailyChampionships(state.matches,state.players,t);
+ if(!daily.days.length)return '';
+ return `<section class="trend-analysis card"><h3>區間分析</h3>
+  ${data.games?trendOverview(data,t):''}
+  ${dailyAnalysis(t,daily)}
+ </section>`;
+}
+function trendOverview(data,t){
  const me=t.playerId?data.rows[0]:null;
  const stats=me?
    [['出賽場次',n(me.games)],['勝 / 敗',`${me.wins} / ${me.losses}`],['勝率',trendRate(me.rate)]]:
@@ -322,7 +390,7 @@ function trendAnalysis(data,t){
  const peak=leadersCount===data.periods.length?'':leadersCount>1?
    `有 ${leadersCount} 個時段並列最多，各打了 ${highest.games} 場。`:
    `${periodLabel(highest.time,t.interval)} 的場次最多，共 ${highest.games} 場。`;
- return `<section class="trend-analysis card"><h3>區間分析</h3><div class="trend-numbers">
+ return `<div class="trend-numbers">
   ${stats.map(([label,value])=>`<div><span>${label}</span><strong>${value}</strong></div>`).join('')}
   </div><p>${summary}。${peak}${averageSample}。</p>
   <div class="table-wrap"><table class="trend-table">
@@ -334,8 +402,7 @@ function trendAnalysis(data,t){
     <td>${r.timed?trendValue(r.average,'average')+` <small>· ${r.timed} 場</small>`:'—'}</td>
     <td class="${r.change>0?'won':r.change<0?'lost':''}">${trendChange(r.change)}</td>
    </tr>`).join('')}</tbody>
-  </table></div><p class="hint">近況變化為最近 5 場與前 5 場的勝率差，單位為百分點。破折號代表資料不足。先後攻和時長各自只計入有記錄的場次。</p>
- </section>`;
+  </table></div><p class="hint">近況變化為最近 5 場與前 5 場的勝率差，單位為百分點。破折號代表資料不足。先後攻和時長各自只計入有記錄的場次。</p>`;
 }
 function chartReadout(chart,index){
  const {times,byTime,metric,interval}=chart;
@@ -344,19 +411,102 @@ function chartReadout(chart,index){
  return `<strong>${periodLabel(time,interval)}</strong><div>${items.map(({name,color,point})=>`<span style="--series:${color}">
   ${e(name)} <b>${trendValue(point.value,metric)}</b>${metric==='rate'?`（${point.wins} 勝 ${point.losses} 敗）`:metric==='average'?`（${point.timed} 場）`:''}</span>`).join('')}</div>`;
 }
+function chartX({view},time){
+ return view.from===view.to?50:100*(time-view.from)/(view.to-view.from);
+}
+function showZoomDots(view){
+ return view.zoom>1&&view.last-view.first<45;
+}
+function chartViewBox(chart){
+ const {times,view}=chart;
+ const left=times.length===1?0:1000*(view.from-times[0])/(times.at(-1)-times[0]);
+ return `${left} 0 ${1000/view.zoom} 240`;
+}
+function chartAxis(chart){
+ const {times,view,interval}=chart;
+ const {first,last,from,to}=view;
+ const ticks=[];
+ if(first>last){
+   ticks.push(from);
+   if(periodLabel(from,interval)!==periodLabel(to,interval))ticks.push(to);
+ }
+ else{
+   const left=chartX(chart,times[first]),right=chartX(chart,times[last]);
+   ticks.push(times[first]);
+   const middle=nearestTrendIndex(times,(times[first]+times[last])/2);
+   const mid=chartX(chart,times[middle]);
+   if(mid-left>31&&right-mid>31)ticks.push(times[middle]);
+   if(right-left>35)ticks.push(times[last]);
+ }
+ const short=taipeiDate(from).slice(0,4)===taipeiDate(to).slice(0,4);
+ return ticks.map(time=>{
+   const x=chartX(chart,time);
+   return `<span class="trend-tick" style="left:${x}%;transform:translateX(-${x}%)">${periodLabel(time,interval,short)}</span>`;
+ }).join('');
+}
+function chartZoomLabel(zoom){return Number(zoom.toFixed(1))+'×'}
+function chartZoomTools({view,times}){
+ if(times.length<2)return '';
+ return `<div class="trend-zoom" role="group" aria-label="時間軸縮放">
+   <span>時間軸</span>
+   <button type="button" data-action="trend-zoom" data-zoom="out" aria-label="縮小時間軸" ${view.zoom===1?'disabled':''}>−</button>
+   <output id="trend-zoom-level">${chartZoomLabel(view.zoom)}</output>
+   <button type="button" data-action="trend-zoom" data-zoom="in" aria-label="放大時間軸" ${view.zoom===MAX_TREND_ZOOM?'disabled':''}>＋</button>
+   <button type="button" data-action="trend-zoom" data-zoom="reset" ${view.zoom===1?'disabled':''} aria-label="重設時間軸縮放">重設</button>
+ </div>`;
+}
+function updateChartView(plot,view,index){
+ const chart=activeChart;
+ const {times}=chart;
+ if(view!==chart.view){
+   chart.view=view;
+   plot.dataset.zoomed=String(view.zoom>1);
+   plot.dataset.detailed=String(showZoomDots(view));
+   plot.querySelector('svg').setAttribute('viewBox',chartViewBox(chart));
+   plot.querySelector('.trend-axis').innerHTML=chartAxis(chart);
+   $('#trend-zoom-level').textContent=chartZoomLabel(view.zoom);
+   $('[data-zoom="in"]').disabled=view.zoom===MAX_TREND_ZOOM;
+   $('[data-zoom="out"]').disabled=$('[data-zoom="reset"]').disabled=view.zoom===1;
+ }
+ // A sparse time series can have a zoomed window between two actual records.
+ chart.index=view.first>view.last?-1:Math.max(view.first,Math.min(view.last,index));
+ const empty=chart.index===-1;
+ plot.style.setProperty('--cursor',empty?'-100%':chartX(chart,times[chart.index])+'%');
+ plot.querySelector('.trend-cursor').hidden=empty;
+ const readout=$('#trend-readout');
+ readout.innerHTML=empty?'這段時間沒有資料，拖曳或按左右鍵移至有紀錄的時段。':chartReadout(chart,chart.index);
+ plot.setAttribute('aria-valuenow',empty?view.last:chart.index);
+ plot.setAttribute('aria-valuetext',readout.textContent.trim());
+}
 function selectChartIndex(plot,index){
  const chart=activeChart;
- if(!chart)return;
- index=Math.max(0,Math.min(chart.times.length-1,index));
+ if(!chart||!plot)return;
+ const {times,view}=chart;
+ index=Math.max(0,Math.min(times.length-1,index));
  if(index===chart.index)return;
- chart.index=index;
- plot.style.setProperty('--cursor',chart.x(chart.times[index])+'%');
- const view=$('#trend-readout');
- view.innerHTML=chartReadout(chart,index);
- plot.setAttribute('aria-valuenow',index);
- plot.setAttribute('aria-valuetext',view.textContent.trim());
+ // Bring the requested period into view without resetting the zoom.
+ const next=index<view.first||index>view.last
+   ?trendViewport(times,view,view.zoom,chartX(chart,times[index])/100,.5):view;
+ updateChartView(plot,next,index);
 }
-function trendChart(data,t){
+function stepChart(plot,step){
+ const {index,view}=activeChart;
+ selectChartIndex(plot,index===-1?(step>0?view.first:view.last):index+step);
+}
+function zoomChart(plot,zoom,anchor){
+ const chart=activeChart;
+ if(!chart||!plot||chart.times.length<2)return;
+ const {view,times,index}=chart;
+ if(anchor==null)anchor=index===-1 ? .5 : chartX(chart,times[index])/100;
+ const next=trendViewport(times,view,zoom,anchor);
+ const focus=index===-1?nearestTrendIndex(times,(view.from+view.to)/2):index;
+ updateChartView(plot,next,focus);
+}
+function adjustChartZoom(plot,action){
+ const zoom=activeChart.view.zoom;
+ zoomChart(plot,action==='reset'?1:action==='in'?zoom*2:zoom/2);
+}
+function trendChart(data,t,previous){
  const {metric,interval}=t;
  const byTime=new Map();
  let max=0;
@@ -378,45 +528,52 @@ function trendChart(data,t){
  const unit=metric==='average'?(max<120000?1000:60000):1;
  const step=metric==='rate'?25:Math.max(1,Math.ceil(max/(unit*4)))*unit;
  const y=value=>100-25*value/step;
- const chart=activeChart={times,byTime,x,metric,interval,index:times.length-1};
+ // Retain the active window on unrelated re-renders, e.g. live group updates.
+ const key=JSON.stringify([state.groupId,t.playerId,t.deckId,t.from,t.to,interval,first,last]);
+ const keep=previous?.key===key&&previous.index>=0&&byTime.has(previous.times[previous.index]);
+ const view=keep?trendViewport(times,previous.view,previous.view.zoom):trendViewport(times);
+ const index=keep?nearestTrendIndex(times,previous.times[previous.index]):times.length-1;
+ const chart=activeChart={times,byTime,metric,interval,index,view,key,pointers:new Map()};
  const guides=Array.from({length:5},(_,i)=>{
    const value=i*step,label=metric==='rate'?value+'%':metric==='average'?mmss(value):n(value);
    return `<div class="trend-guide" style="bottom:${25*i}%"><span>${label}</span></div>`;
  }).join('');
- const ticks=times.filter((v,i)=>!i||i===times.length-1);
- if(times.length>2){
-   const middle=times.reduce((best,p)=>Math.abs(x(p)-50)<Math.abs(x(best)-50)?p:best);
-   if(x(middle)>30&&x(middle)<70)ticks.splice(1,0,middle);
- }
- const sameYear=taipeiDate(first).slice(0,4)===taipeiDate(last).slice(0,4);
- const axis=ticks.map(time=>`<span class="trend-tick" style="left:${x(time)}%;transform:translateX(-${x(time)}%)">${periodLabel(time,interval,sameYear)}</span>`).join('');
  const paths=lines.map(({color,points})=>{
-   const path=points.map((p,i)=>`${i?'L':'M'}${(x(p.time)*10).toFixed(2)},${(y(p.value)*2.4).toFixed(2)}`).join('');
+   const coords=points.map(p=>`${(x(p.time)*10).toFixed(5)},${(y(p.value)*2.4).toFixed(3)}`);
+   const path='M'+coords.join('L');
    const area=lines.length===1&&points.length>1?`<path d="${path} L1000 240 L0 240 Z" fill="url(#trend-fill)"/>`:'';
-   return `${area}<path d="${path}" vector-effect="non-scaling-stroke" fill="none" stroke="${color}" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.6"/>`;
+   // Round line caps on zero-length segments keep dots at a fixed pixel size.
+   const dense=points.length>45||data.games>300;
+   const dots=coords.map(c=>'M'+c+'h0');
+   const lastDot=dense?dots.pop():'';
+   return `${area}<g fill="none" stroke="${color}" stroke-linecap="round" stroke-linejoin="round">
+    <path d="${path}" vector-effect="non-scaling-stroke" stroke-width="2.6"/>
+    ${dots.length?`<path class="${dense?'trend-zoom-dots':'trend-dots'}" d="${dots.join('')}" vector-effect="non-scaling-stroke" stroke-width="7"/>`:''}
+    ${lastDot?`<path d="${lastDot}" vector-effect="non-scaling-stroke" stroke-width="7"/>`:''}
+   </g>`;
  }).join('');
- const dots=lines.map(({color,points})=>(points.length>45||data.games>300?points.slice(-1):points).map(p=>
-   `<i style="--series:${color};left:${x(p.time)}%;top:${y(p.value)}%"></i>`).join('')).join('');
  const legend=lines.map(line=>line.id&& !t.playerId?`<button type="button" data-action="trend-player" data-id="${e(line.id)}" style="--series:${line.color}">${e(line.name)}</button>`:
    `<span style="--series:${line.color}">${e(line.name)}</span>`).join('');
  return `<div class="trend-legend">${legend}${t.playerId?'<button class="trend-all" data-action="trend-player" data-id="">顯示全部玩家</button>':''}</div>
-  <div id="trend-plot" data-interval="${interval}" role="slider" aria-label="選擇對戰時段" tabindex="0" aria-valuemin="0" aria-valuemax="${times.length-1}" aria-valuenow="${chart.index}" aria-valuetext="${periodLabel(last,interval)}" aria-describedby="trend-readout" style="--cursor:${x(last)}%">
+  ${chartZoomTools(chart)}
+  <div id="trend-plot" data-interval="${interval}" data-zoomed="${view.zoom>1}" data-detailed="${showZoomDots(view)}" role="slider" aria-label="選擇對戰時段" tabindex="0" aria-valuemin="0" aria-valuemax="${times.length-1}" aria-valuenow="${index}" aria-valuetext="${periodLabel(times[index],interval)}" aria-describedby="trend-readout trend-help" style="--cursor:${chartX(chart,times[index])}%">
    ${guides}
-   <svg preserveAspectRatio="none" viewBox="0 0 1000 240" aria-hidden="true">
+   <svg preserveAspectRatio="none" viewBox="${chartViewBox(chart)}" aria-hidden="true">
     <defs><linearGradient id="trend-fill" x1="0" y1="0" x2="0" y2="1"><stop stop-color="${lines[0].color}" stop-opacity=".24"/><stop offset="1" stop-color="${lines[0].color}" stop-opacity="0"/></linearGradient></defs>
     ${paths}
    </svg>
-   <div class="trend-cursor"></div>${dots}${axis}
+   <div class="trend-cursor"></div><div class="trend-axis">${chartAxis(chart)}</div>
   </div>
   <div class="trend-scrub">
    <button type="button" data-action="trend-step" data-step="-1" aria-label="上一個時段">‹</button>
-   <div id="trend-readout">${chartReadout(chart,chart.index)}</div>
+   <div id="trend-readout">${chartReadout(chart,index)}</div>
    <button type="button" data-action="trend-step" data-step="1" aria-label="下一個時段">›</button>
   </div>
-  <p class="hint">${times.length===1?'目前只有一個時段，改用更細的時間單位可查看更多變化。':'點選圖表或使用左右鍵查看各時段數值。'}${t.cumulative?'從所選區間起累計。':'各時段分開計算。'}只標示有資料的時段。${interval==='week'?'每週從週一開始。':''}</p>`;
+  <p class="hint" id="trend-help">${times.length===1?'目前只有一個時段，改用更細的時間單位可查看更多變化。':'點圖或按左右鍵查看數值。點圖後可用滾輪或 ＋／− 縮放，也可用雙指縮放，放大後拖曳平移。'}${t.cumulative?'從所選區間起累計。':'各時段分開計算。'}只標示有資料的時段。${interval==='week'?'每週從週一開始。':''}</p>`;
 }
+
 function trendsPage(){
- const t=state.trend;
+ const t=state.trend,previous=activeChart;
  activeChart=null;
  const data=battleTrends(state.matches,state.players,t);
  const error=t.from&&t.to&&t.from>t.to?'開始日期不能晚於結束日期。':'這個區間還沒有對戰紀錄，試試其他日期或牌組。';
@@ -430,8 +587,8 @@ function trendsPage(){
    <div class="trend-title"><h3>${t.cumulative?'累積':'分期'}${metric}</h3>
     <div class="trend-range"><button data-action="trend-mode" data-mode="cumulative" aria-pressed="${t.cumulative}">累積</button><button data-action="trend-mode" data-mode="period" aria-pressed="${!t.cumulative}">分期</button></div>
    </div>
-   ${data.games?trendChart(data,t):`<div class="empty">${error}</div>`}
-  </section>${data.games?trendAnalysis(data,t):''}`;
+   ${data.games?trendChart(data,t,previous):`<div class="empty">${error}</div>`}
+  </section>${trendAnalysis(data,t)}`;
 }
 
 function matchesPage(){
@@ -1516,11 +1673,18 @@ async function handleAction(action,el){
   case 'trend-range':{
     const days=Number(el.dataset.days),now=Date.now();
     state.trend.from=days?taipeiDate(now-(days-1)*86400000):'';
-    state.trend.to=days?taipeiDate(now):'';render();break;
+    state.trend.to=days?taipeiDate(now):'';state.trend.dayPage=0;render();break;
+  }
+  case 'trend-days':{
+    state.trend.dayPage+=Number(el.dataset.step);
+    $('#daily-results').innerHTML=dailyResults(state.trend);
+    const next=$(`.daily-pages button[data-step="${el.dataset.step}"]:enabled`)||$('.daily-pages button:enabled');
+    next?.focus({preventScroll:true});break;
   }
   case 'trend-mode':state.trend.cumulative=el.dataset.mode==='cumulative';render();break;
   case 'trend-player':chooseTrendPlayer(el.dataset.id);break;
-  case 'trend-step':if(activeChart)selectChartIndex($('#trend-plot'),activeChart.index+Number(el.dataset.step));break;
+  case 'trend-step':if(activeChart)stepChart($('#trend-plot'),Number(el.dataset.step));break;
+  case 'trend-zoom':if(activeChart)adjustChartZoom($('#trend-plot'),el.dataset.zoom);break;
   case 'more-menu':openModal('more');break;
   case 'reward-dismiss':dismissReward();break;
   case 'reward-visit-frames':dismissReward(true);break;
@@ -1777,22 +1941,68 @@ app.addEventListener('click',event=>{
   if(event.target.closest('.modal')&&act.dataset.action==='backdrop')return;
   handleAction(act.dataset.action,act).catch(err=>toast(readableError(err),true));
 });
-function inspectTrend(event){
- const plot=event.target.closest('#trend-plot');
- if(!plot||!activeChart)return;
+function trendPosition(plot,clientX){
  const {left,width}=plot.getBoundingClientRect();
- const {times,x}=activeChart;
- const position=100*(event.clientX-left)/width;
- let lo=0,hi=times.length-1;
- while(lo<hi){
-   const mid=Math.floor((lo+hi)/2);
-   if(position<(x(times[mid])+x(times[mid+1]))/2)hi=mid;
-   else lo=mid+1;
- }
- selectChartIndex(plot,lo);
+ return Math.max(0,Math.min(1,(clientX-left)/width));
 }
-app.addEventListener('pointerdown',inspectTrend);
-app.addEventListener('pointermove',inspectTrend);
+function inspectTrend(plot,position){
+ const {times,view}=activeChart;
+ if(view.first>view.last)return;
+ const nearest=nearestTrendIndex(times,view.from+position*(view.to-view.from));
+ selectChartIndex(plot,Math.max(view.first,Math.min(view.last,nearest)));
+}
+function trendGesture(plot){
+ const {pointers,view}=activeChart;
+ const [a,b]=pointers.values();
+ if(!a)return null;
+ const distance=b?Math.max(1,Math.hypot(b.clientX-a.clientX,b.clientY-a.clientY)):0;
+ const center=b?(a.clientX+b.clientX)/2:a.clientX;
+ return {view,distance,position:trendPosition(plot,center)};
+}
+app.addEventListener('pointerdown',event=>{
+ const plot=event.target.closest('#trend-plot'),chart=activeChart;
+ if(!plot||!chart||event.button!==0||chart.pointers.size>=2)return;
+ plot.setPointerCapture(event.pointerId);
+ chart.pointers.set(event.pointerId,event);
+ chart.gesture=trendGesture(plot);
+ if(chart.pointers.size===1)inspectTrend(plot,chart.gesture.position);
+});
+app.addEventListener('pointermove',event=>{
+ const plot=event.target.closest('#trend-plot'),chart=activeChart;
+ if(!plot||!chart)return;
+ if(!chart.pointers.has(event.pointerId)){
+   if(!chart.pointers.size&&event.pointerType==='mouse')inspectTrend(plot,trendPosition(plot,event.clientX));
+   return;
+ }
+ chart.pointers.set(event.pointerId,event);
+ const start=chart.gesture,now=trendGesture(plot);
+ if(chart.times.length<2||(!start.distance&&start.view.zoom===1)){
+   inspectTrend(plot,now.position);return;
+ }
+ const factor=start.distance?now.distance/start.distance:1;
+ const view=trendViewport(chart.times,start.view,start.view.zoom*factor,start.position,now.position);
+ const index=nearestTrendIndex(chart.times,view.from+(view.to-view.from)*now.position);
+ updateChartView(plot,view,index);
+});
+function endChartGesture(event){
+ const chart=activeChart;
+ if(!chart?.pointers.delete(event.pointerId))return;
+ chart.gesture=trendGesture($('#trend-plot'));
+}
+for(const name of ['pointerup','pointercancel','lostpointercapture'])app.addEventListener(name,endChartGesture);
+app.addEventListener('wheel',event=>{
+ const plot=event.target.closest('#trend-plot');
+ // Ordinary page scroll stays available until the plot has focus.
+ if(!plot||!activeChart||activeChart.times.length<2||!event.deltaY||
+    (document.activeElement!==plot&&!event.ctrlKey))return;
+ const {zoom}=activeChart.view;
+ if(!event.ctrlKey&&((zoom===1&&event.deltaY>0)||(zoom===MAX_TREND_ZOOM&&event.deltaY<0)))return;
+ event.preventDefault();
+ const delta=event.deltaY*(event.deltaMode===1?16:event.deltaMode===2?300:1);
+ const scale=2**(-Math.max(-120,Math.min(120,delta))/120);
+ zoomChart(plot,zoom*scale,trendPosition(plot,event.clientX));
+},{passive:false});
+
 app.addEventListener('focusin',event=>{
   const input=event.target.closest('.deck-combo-input');if(!input)return;
   const combo=input.closest('.deck-combo');closeDeckCombos(combo);filterDeckCombo(combo,'');
@@ -1804,9 +2014,13 @@ document.addEventListener('keydown',event=>{
 });
 app.addEventListener('keydown',event=>{
   if(event.target.id==='trend-plot'&&activeChart){
-    const {index,times}=activeChart;
-    const next={ArrowLeft:index-1,ArrowRight:index+1,Home:0,End:times.length-1}[event.key];
-    if(Number.isInteger(next)){event.preventDefault();selectChartIndex(event.target,next);}
+    if(event.ctrlKey||event.metaKey||event.altKey)return;
+    const {key,target}=event;
+    if(key==='ArrowLeft'||key==='ArrowRight')stepChart(target,key==='ArrowLeft'?-1:1);
+    else if(key==='Home'||key==='End')selectChartIndex(target,key==='Home'?0:activeChart.times.length-1);
+    else if(['+','=','-','0'].includes(key))adjustChartZoom(target,key==='0'?'reset':key==='-'?'out':'in');
+    else return;
+    event.preventDefault();
     return;
   }
   if(!event.target.matches('.deck-combo-input'))return;
@@ -1833,9 +2047,14 @@ app.addEventListener('change',async event=>{
     state[target.id==='quick-history-from'?'quickHistoryFrom':'quickHistoryTo']=target.value;
     state.quickHistoryLimit=5;refreshQuickHistoryResults();return;
   }
+  if(target.id==='daily-min-games'){
+    state.trend.minGames=Number(target.value);state.trend.dayPage=0;
+    $('#daily-results').innerHTML=dailyResults(state.trend);return;
+  }
   if(target.dataset.trend){
     const key=target.dataset.trend,t=state.trend;
     if(key==='playerId'){chooseTrendPlayer(target.value);return;}
+    if(key==='from'||key==='to')t.dayPage=0;
     if(key==='metric'&&target.value==='total'){t.playerId='';t.deckId='';}
     t[key]=target.value;render();return;
   }
@@ -2086,13 +2305,13 @@ async function init(){
   if(watchId){
     if(!/^[a-zA-Z0-9_-]{12,80}$/.test(watchId)){state.publicWatchError='觀賽連結格式不正確。';publicWatchPage();return;}
     try{
-      adapter=configured?(await import('./firebase-adapter.js?v=2.10.0')).firebaseAdapter:demoAdapter;
+      adapter=configured?(await import('./firebase-adapter.js?v=2.11.0')).firebaseAdapter:demoAdapter;
       adapter.subscribePublicTournament(watchId,t=>{state.publicTournament=t;state.publicWatchError=t?'':'找不到賽事或公開資料尚未建立。';publicWatchPage();},err=>{state.publicWatchError=readableError(err);publicWatchPage();});
       publicWatchPage();return;
     }catch(err){state.publicWatchError=readableError(err);publicWatchPage();return;}
   }
   if(!configured){adapter=demoAdapter;state.user=null;authPage();return}
-  try{const mod=await import('./firebase-adapter.js?v=2.10.0');adapter=mod.firebaseAdapter;adapter.onAuth(afterAuth);}
+  try{const mod=await import('./firebase-adapter.js?v=2.11.0');adapter=mod.firebaseAdapter;adapter.onAuth(afterAuth);}
   catch(error){console.error(error);app.innerHTML=`<div class="intro-box"><h2>Firebase 初始化失敗</h2><p>${e(readableError(error))}</p><p>請檢查 firebase-config.js 的專案設定，並確認已啟用 Authentication 與 Firestore。</p></div>`;}
 }
 init();

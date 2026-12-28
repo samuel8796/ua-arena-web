@@ -30,7 +30,7 @@ export function resolvePlayerDeckSelection(playerId,selectedId,decks=[]) {
   const eligible=decks.filter(d=>d.ownerUid===playerId && d.active!==false);
   return eligible.some(d=>d.id===selectedId) ? selectedId : (eligible[0]?.id||'');
 }
-export function assertMatch({playerA,playerB,deckA,deckB,winner,guestDeck}, players=[],decks=[], {allowGuest=false}={}) {
+export function assertMatch({playerA,playerB,deckA,deckB,winner,guestDeck}, players=[],decks=[], {allowGuest=false,original=null}={}) {
   if(!playerA || !playerB || playerA===playerB) throw new Error('請選擇兩位不同的玩家。');
   if(!players.some(p=>p.id===playerA)||!players.some(p=>p.id===playerB)) throw new Error('玩家不存在。');
   const hasGuest=playerA===GUEST_PLAYER_ID || playerB===GUEST_PLAYER_ID;
@@ -41,8 +41,10 @@ export function assertMatch({playerA,playerB,deckA,deckB,winner,guestDeck}, play
     if(!guestDeck || typeof guestDeck.name!=='string'||!guestDeck.name.trim()||guestDeck.name.trim().length>42
        || !COLORS.some(c=>c.id===guestDeck.color))throw new Error('請填寫訪客使用牌組的名稱與顏色。');
   }else if(guestDeck)throw new Error('非訪客對戰不可包含訪客牌組。');
-  for(const [id,deckId] of [[playerA,deckA],[playerB,deckB]]){
+  for(const [id,deckId,side] of [[playerA,deckA,'A'],[playerB,deckB,'B']]){
     if(id===GUEST_PLAYER_ID)continue;
+    // An existing assignment may have since been archived. It cannot be reassigned.
+    if(deckId && original?.playerA===playerA && original.playerB===playerB && original['deck'+side]===deckId)continue;
     const found=decks.find(d=>d.id===deckId);
     if(!found||found.ownerUid!==id||found.active===false)throw new Error('牌組必須屬於所選玩家且仍在使用中。');
   }
@@ -62,10 +64,40 @@ export function parsePlayedAt(raw,now=Date.now()) {
   if(!Number.isFinite(m)||d.getFullYear()<2000||m>now+300000 || d.getFullYear()!==Number(text.slice(0,4)) || d.getMonth()+1!==Number(text.slice(5,7)) || d.getDate()!==Number(text.slice(8,10)) || d.getHours()!==Number(text.slice(11,13)) || d.getMinutes()!==Number(text.slice(14,16)))throw new Error('對戰時間不可早於 2000 年、晚於現在，或使用無效日期。');
   return d;
 }
-export function filterMatches(matches=[], {playerId='',from='',to=''}={}) {
-  const start=from?new Date(from+'T00:00:00').getTime():-Infinity;
-  const end=to?new Date(to+'T23:59:59.999').getTime():Infinity;
+export function matchDurationMs(m) {
+  const value=m.timing?.enabled ? m.timing.elapsedMs : m.durationMs;
+  return Number.isSafeInteger(value)&&value>=0?value:null;
+}
+export function manualDuration({durationMinutes='',durationSeconds=''}={}) {
+  if(durationMinutes===''&&durationSeconds==='')return null;
+  const min=Number(durationMinutes),sec=Number(durationSeconds);
+  const ms=(min*60+sec)*1000;
+  if(!Number.isInteger(min)||min<0||!Number.isInteger(sec)||sec<0||sec>59||ms<1000||ms>86400000)
+    throw new Error('請填寫 1 秒到 24 小時的對戰時長，秒數須為 0 到 59。');
+  return ms;
+}
+export function durationMatches(m,filter='') {
+  if(!filter)return true;
+  const ms=matchDurationMs(m);
+  if(filter==='unknown')return ms===null;
+  if(ms===null)return false;
+  const minutes=ms/60000;
+  switch(filter){
+    case 'known':return true;
+    case 'short':return minutes<10;
+    case 'medium':return minutes>=10&&minutes<20;
+    case 'long':return minutes>=20&&minutes<30;
+    case 'overtime':return minutes>=30;
+    default:return false;
+  }
+}
+// Align date filters and chart boundaries with the Taipei timestamps on the history page.
+export const dayStartMs=date=>Date.parse(date+'T00:00:00+08:00');
+export function filterMatches(matches=[], {playerId='',from='',to='',duration=''}={}) {
+  const start=from?dayStartMs(from):-Infinity;
+  const end=to?dayStartMs(to)+86400000-1:Infinity;
   return matches.filter(m=>(!playerId||m.playerA===playerId||m.playerB===playerId)
+    && durationMatches(m,duration)
     && matchTimeMs(m)>=start && matchTimeMs(m)<=end)
     .sort((a,b)=>matchTimeMs(b)-matchTimeMs(a));
 }
@@ -184,18 +216,27 @@ export function deckDetailStats(uid,deckId,matches=[],players=[],decks=[]) {
  for(const m of games){
   const oppId=m.playerA===uid?m.playerB:m.playerA;
   const oppDeck=m.playerA===uid?m.deckB:m.deckA;
-  const key=oppId+'|'+oppDeck;
-  if(!opponents.has(key))opponents.set(key,{playerId:oppId,deckId:oppDeck,games:0,wins:0,losses:0});
+  const guest=oppId===GUEST_PLAYER_ID?m.guestDeck:null;
+  const key=JSON.stringify([oppId,oppDeck,guest?.name?.trim(),guest?.color]);
+  if(!opponents.has(key))opponents.set(key,{key,playerId:oppId,deckId:oppDeck,guest,groupId:m.groupId,games:0,wins:0,losses:0});
   const item=opponents.get(key);item.games++;
   if(m.winner===uid)item.wins++;else item.losses++;
  }
  const combos=[...opponents.values()];
  const best=(key)=>combos.filter(x=>x[key]>0).sort((a,b)=>b[key]-a[key]||b.games-a.games||a.playerId.localeCompare(b.playerId))[0]||null;
- const label=item=>item?{...item,playerName:players.find(p=>p.id===item.playerId)?.nickname||item.playerId,
-   deckName:decks.find(d=>d.id===item.deckId)?.name||
-     (item.deckId==='__ua_guest_deck__'?'訪客牌組':'已封存牌組')}:null;
+ const names=new Map(players.map(p=>[p.id,p.nickname]));
+ const libraries=new Map(decks.map(d=>[d.id,d]));
+ const label=item=>{
+   if(!item)return null;
+   const d=item.guest||libraries.get(item.deckId);
+   const visitor=item.playerId===GUEST_PLAYER_ID;
+   return {...item,rate:Math.round(item.wins*100/item.games),
+     playerName:visitor?'訪客玩家':names.get(item.playerId)||'其他戰團玩家',
+     deckName:d?.name||(visitor?'訪客牌組':'未載入牌組'),color:d?.color};
+ };
  return {games:games.length,wins,losses:games.length-wins,rate:games.length?Math.round(wins*100/games.length):0,
-   sides:sideRecordStats(uid,games),mostDefeated:label(best('wins')),mostLostTo:label(best('losses'))};
+   sides:sideRecordStats(uid,games),mostDefeated:label(best('wins')),mostLostTo:label(best('losses')),
+   matchups:combos.map(label).sort((a,b)=>b.games-a.games||b.wins-a.wins||a.deckName.localeCompare(b.deckName,'zh-Hant'))};
 }
 export function computeStats(players=[],decks=[],matches=[]) {
   const active=matches.filter(m=>m.status==='active');
@@ -255,4 +296,81 @@ export function aggregatePersonalStats(uid, groupMatches={}) {
   const games=byGroup.reduce((n,g)=>n+g.games,0);
   const wins=byGroup.reduce((n,g)=>n+g.wins,0);
   return {games,wins,losses:games-wins,rate:games?Math.round(100*wins/games):0,byGroup};
+}
+
+// Analytics use playedAt, falling back to createdAt for older records.
+// Taipei has a fixed UTC+8 offset throughout the supported history (2000 onward).
+const TAIPEI_OFFSET=8*3600000;
+export const taipeiDate=ms=>new Date(ms+TAIPEI_OFFSET).toISOString().slice(0,10);
+export function periodStart(ms,interval){
+  const local=new Date(ms+TAIPEI_OFFSET);
+  local.setUTCMinutes(0,0,0);
+  if(interval!=='hour')local.setUTCHours(0);
+  if(interval==='week')local.setUTCDate(local.getUTCDate()-(local.getUTCDay()+6)%7);
+  if(interval==='month')local.setUTCDate(1);
+  return local.getTime()-TAIPEI_OFFSET;
+}
+export function trendDeckKey(match,uid){
+  if(uid===GUEST_PLAYER_ID)return JSON.stringify([match.guestDeck?.name?.trim(),match.guestDeck?.color]);
+  return match.playerA===uid?match.deckA:match.playerB===uid?match.deckB:'';
+}
+
+function emptyTotals(){return {games:0,wins:0,timed:0,elapsed:0}}
+function addTotals(t,games,wins,timed,elapsed){
+  t.games+=games;t.wins+=wins;t.timed+=timed;t.elapsed+=elapsed;
+}
+function summary(t){
+  return {games:t.games,wins:t.wins,losses:t.games-t.wins,rate:t.games?t.wins*100/t.games:null,
+    timed:t.timed,average:t.timed?t.elapsed/t.timed:null};
+}
+function trendPoints(buckets,metric,cumulative){
+  const running=emptyTotals(),points=[];
+  for(const [time,bucket] of buckets){
+    const {games,wins,timed,elapsed}=bucket;
+    addTotals(running,games,wins,timed,elapsed);
+    // A period without a measured game has no duration, even for a running average.
+    if(metric==='average'&&!timed)continue;
+    const stats=summary(cumulative?running:bucket);
+    points.push({time,...stats,value:stats[metric]});
+  }
+  return points;
+}
+export function battleTrends(matches,players,options={}){
+  const {playerId='',deckId='',interval='day',metric='rate',cumulative=true}=options;
+  const groupTotal=metric==='total'&&!playerId;
+  const selected=filterMatches(matches,options).reverse().filter(m=>
+    m.status==='active' && matchTimeMs(m)>0 && m.playerA && m.playerB && m.playerA!==m.playerB &&
+    [m.playerA,m.playerB].includes(m.winner) &&
+    (!deckId || (playerId && trendDeckKey(m,playerId)===deckId)));
+  const names=new Map(players.map(p=>[p.id,p.nickname]));
+  const playerStats=new Map(),periods=new Map(),overall=emptyTotals();
+  for(const m of selected){
+    const time=periodStart(matchTimeMs(m),interval);
+    const ms=matchDurationMs(m),timed=Number(ms!==null);
+    addTotals(overall,1,0,timed,ms??0);
+    if(!periods.has(time))periods.set(time,emptyTotals());
+    addTotals(periods.get(time),1,0,timed,ms??0);
+    for(const id of playerId?[playerId]:[m.playerA,m.playerB]){
+      if(!playerStats.has(id))playerStats.set(id,{id,name:names.get(id)||'未知玩家',
+        ...emptyTotals(),buckets:new Map(),recent:[],first:0,firstWins:0,second:0,secondWins:0});
+      const row=playerStats.get(id),win=Number(m.winner===id);
+      if(!row.buckets.has(time))row.buckets.set(time,emptyTotals());
+      addTotals(row,1,win,timed,ms??0);
+      addTotals(row.buckets.get(time),1,win,timed,ms??0);
+      if([m.playerA,m.playerB].includes(m.firstPlayer)){
+        const role=m.firstPlayer===id?'first':'second';
+        row[role]++;row[role+'Wins']+=win;
+      }
+      row.recent.push(win);
+      if(row.recent.length>10)row.recent.shift();
+    }
+  }
+  const rows=[...playerStats.values()].map(row=>{
+    const {buckets,recent,...fields}=row;
+    const change=recent.length===10?recent.reduce((sum,x,i)=>sum+(i<5?-x:x),0)*20:null;
+    return {...fields,...summary(row),recent,change,points:groupTotal?[]:trendPoints(buckets,metric==='total'?'games':metric,cumulative)};
+  }).sort((a,b)=>b.games-a.games||b.wins-a.wins||a.name.localeCompare(b.name,'zh-Hant'));
+  const series=groupTotal?[{id:'',name:'全團合計',points:trendPoints(periods,'games',cumulative)}]:rows;
+  return {games:overall.games,timed:overall.timed,average:summary(overall).average,rows,series,
+    periods:[...periods].map(([time,t])=>({time,games:t.games}))};
 }

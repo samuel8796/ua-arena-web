@@ -88,6 +88,24 @@ service cloud.firestore {
               && d.deckB == '__ua_guest_deck__' && activeDeck(gid,d.deckA,d.playerA)))
       );
     }
+    function validDuration(d) {
+      return !('durationMs' in d)
+        || (!('quickMatchId' in d) && d.durationMs is int
+          && d.durationMs >= 1000 && d.durationMs <= 86400000);
+    }
+    // The original deck can stay on its own side even if it has since been
+    // archived. Every replacement must be active and owned by that player.
+    function validDeckCorrection(gid,d,prior) {
+      return (d.playerA != prior.playerA || d.playerB != prior.playerB)
+        ? validBattleSide(gid,d)
+        : (((d.playerA == '__ua_guest__' || d.playerB == '__ua_guest__')
+              ? (personalGroup(gid) && validGuestDeck(d))
+              : !('guestDeck' in d))
+          && (d.deckA == prior.deckA
+            || (d.playerA != '__ua_guest__' && memberExists(gid,d.playerA) && activeDeck(gid,d.deckA,d.playerA)))
+          && (d.deckB == prior.deckB
+            || (d.playerB != '__ua_guest__' && memberExists(gid,d.playerB) && activeDeck(gid,d.deckB,d.playerB))));
+    }
     // Account-owned deck library: not tied to any play group.
     // Other signed-in users may READ deck cards for opponent selections.
     // Only the owner may create, edit or archive them.
@@ -566,7 +584,8 @@ service cloud.firestore {
         allow get, list: if member(gid);
         allow create: if member(gid)
           && request.resource.data.keys().hasAll(['playerA','deckA','playerB','deckB','winner','note','recordedBy','status','createdAt'])
-          && request.resource.data.keys().hasOnly(['playerA','deckA','playerB','deckB','guestDeck','winner','note','recordedBy','status','createdAt','quickMatchId','timing','playedAt','firstPlayer','isBackfill','tournamentId','tournamentRound','tournamentMatch','tournamentTitle'])
+          && request.resource.data.keys().hasOnly(['playerA','deckA','playerB','deckB','guestDeck','winner','note','recordedBy','status','createdAt','quickMatchId','timing','durationMs','playedAt','firstPlayer','isBackfill','tournamentId','tournamentRound','tournamentMatch','tournamentTitle'])
+          && validDuration(request.resource.data)
           && request.resource.data.playerA is string && request.resource.data.playerB is string
           && request.resource.data.playerA != request.resource.data.playerB
           && validBattleSide(gid,request.resource.data)
@@ -617,7 +636,8 @@ service cloud.firestore {
           && !('quickMatchId' in resource.data)
           && (resource.data.recordedBy == request.auth.uid || groupOwner(gid))
           && request.resource.data.diff(resource.data).affectedKeys()
-               .hasOnly(['playerA','playerB','deckA','deckB','guestDeck','winner','firstPlayer','isBackfill','note','playedAt'])
+               .hasOnly(['playerA','playerB','deckA','deckB','guestDeck','winner','firstPlayer','isBackfill','note','playedAt','durationMs'])
+          && validDuration(request.resource.data)
           && request.resource.data.playerA is string && request.resource.data.playerB is string
           && request.resource.data.playerA != request.resource.data.playerB
           && request.resource.data.winner in [request.resource.data.playerA,request.resource.data.playerB]
@@ -632,17 +652,27 @@ service cloud.firestore {
           && request.resource.data.playedAt.toMillis() <= request.time.toMillis() + 300000
           && (!request.resource.data.diff(resource.data).affectedKeys()
                 .hasAny(['playerA','playerB','deckA','deckB','guestDeck'])
-              || validBattleSide(gid,request.resource.data));
-        // Timed match results can adjust winner or note but not timing or turns.
+              || validDeckCorrection(gid,request.resource.data,resource.data));
+        // Timed result corrections never change the session, participants, play order or clocks.
         allow update: if member(gid)
           && resource.data.status == 'active'
           && ('quickMatchId' in resource.data)
           && !('tournamentId' in resource.data)
           && (resource.data.recordedBy == request.auth.uid || groupOwner(gid)
               || resource.data.playerA == request.auth.uid || resource.data.playerB == request.auth.uid)
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['winner','note'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['winner','note','deckA','deckB','guestDeck'])
+          && validDeckCorrection(gid,request.resource.data,resource.data)
           && request.resource.data.winner in [resource.data.playerA,resource.data.playerB]
           && request.resource.data.note is string && request.resource.data.note.size() <= 200;
+        // Only the event host may correct deck choices and duration. The bracket stays immutable.
+        allow update: if member(gid)
+          && resource.data.status == 'active'
+          && ('tournamentId' in resource.data) && !('quickMatchId' in resource.data)
+          && resource.data.recordedBy == request.auth.uid
+          && get(/databases/$(database)/documents/groups/$(gid)/tournaments/$(resource.data.tournamentId)).data.createdBy == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['deckA','deckB','durationMs'])
+          && validDuration(request.resource.data)
+          && validDeckCorrection(gid,request.resource.data,resource.data);
         // Soft void only: no stealth edits of score or participants.
         allow update: if member(gid)
           && !('tournamentId' in resource.data)

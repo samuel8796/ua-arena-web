@@ -1,5 +1,5 @@
 import { firebaseConfig, aiSettings } from './firebase-config.js';
-import { RULE_SYSTEM_PROMPT, personalGroupId, personalGroupName, parsePlayedAt } from './core.mjs?v=2.9.3';
+import { RULE_SYSTEM_PROMPT, personalGroupId, personalGroupName, parsePlayedAt } from './core.mjs?v=2.10.0';
 import { createQuickMatch, changeQuickMatch, quickMatchResult } from './quick-core.mjs?v=2.6';
 import { addTournamentEntrant, addTournamentGuest, removeTournamentEntrant, startTournament, recordTournamentWinner, publicTournamentSnapshot, serializeTournamentRounds, deserializeTournamentRounds } from './tournament-core.mjs?v=2.1';
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/12.4.0/firebase-app.js';
@@ -310,7 +310,7 @@ export const firebaseAdapter = {
     const unsubs=groupIds.map(gid=>onSnapshot(
       query(colRef(gid,'matches'),or(where('playerA','==',uid),where('playerB','==',uid))),
       snapshot=>{
-        byGroup[gid]=snapshot.docs.map(tidy);
+        byGroup[gid]=snapshot.docs.map(s=>({...tidy(s),groupId:gid}));
         onChange({...byGroup});
       },onError));
     return ()=>unsubs.forEach(fn=>fn());
@@ -322,6 +322,16 @@ export const firebaseAdapter = {
       onChange({...byGroup});
     },onError));
     return ()=>unsubs.forEach(stop=>stop());
+  },
+  // Only resolve missing names for opponents of the deck being viewed.
+  async getOpponentLabels(gid,uid,deckId,needPlayer,needDeck){
+    const [member,library]=await Promise.all([
+      needPlayer?getDoc(memberRef(gid,uid)):null,
+      needDeck?getDoc(personalDeckRef(uid,deckId)):null
+    ]);
+    const deck=library&&!library.exists()?await getDoc(doc(db,'groups',gid,'decks',deckId)):library;
+    const d=deck?.data();
+    return {playerName:member?.data()?.nickname,deckName:d?.name,color:d?.color};
   },
   async getPlayerCard(uid){
     const snap=await getDoc(playerCardRef(uid));
@@ -383,18 +393,30 @@ export const firebaseAdapter = {
   async addMatch(gid,uid,m){
     const playedAt=m.playedAt?parsePlayedAt(m.playedAt):new Date();
     await addDoc(colRef(gid,'matches'),{playerA:m.playerA,deckA:m.deckA,playerB:m.playerB,deckB:m.deckB,winner:m.winner,
+      ...(m.durationMs!=null?{durationMs:m.durationMs}:{}),
       ...(m.guestDeck?{guestDeck:{name:m.guestDeck.name.trim(),color:m.guestDeck.color}}:{}),
       ...(m.firstPlayer?{firstPlayer:m.firstPlayer}:{}),isBackfill:m.isBackfill===true,playedAt:Timestamp.fromDate(playedAt),
       note:(m.note||'').trim(),recordedBy:uid,status:'active',createdAt:serverTimestamp()});
   },
-  async updateTimedMatch(gid,id,winner,note){
+  async updateTimedMatch(gid,id,m){
     const ref=doc(db,'groups',gid,'matches',id);
-    const snap=await getDoc(ref);
-    if(!snap.exists())throw new Error('找不到這場對戰。');
-    const before=snap.data();
-    if(before.status!=='active'||!before.quickMatchId||before.tournamentId||
-       ![before.playerA,before.playerB].includes(winner))throw new Error('此計時對戰不可編輯。');
-    await updateDoc(ref,{winner,note:String(note||'').trim().slice(0,200)});
+    await runTransaction(db,async tx=>{
+      const before=(await tx.get(ref)).data();
+      if(before?.status!=='active'||!before.quickMatchId||before.tournamentId||
+         before.playerA!==m.playerA||before.playerB!==m.playerB||
+         ![before.playerA,before.playerB].includes(m.winner))throw new Error('此計時對戰不可編輯。');
+      tx.update(ref,{deckA:m.deckA,deckB:m.deckB,winner:m.winner,note:(m.note||'').trim().slice(0,200),
+        ...(m.guestDeck?{guestDeck:{name:m.guestDeck.name.trim(),color:m.guestDeck.color}}:{})});
+    });
+  },
+  async updateTournamentDecks(gid,id,m){
+    const ref=doc(db,'groups',gid,'matches',id);
+    await runTransaction(db,async tx=>{
+      const before=(await tx.get(ref)).data();
+      if(before?.status!=='active'||!before.tournamentId||before.recordedBy!==auth.currentUser?.uid||
+         before.playerA!==m.playerA||before.playerB!==m.playerB)throw new Error('此賽事戰績不可編輯。');
+      tx.update(ref,{deckA:m.deckA,deckB:m.deckB,durationMs:m.durationMs??deleteField()});
+    });
   },
   async updateMatch(gid,id,m){
     const ref=doc(db,'groups',gid,'matches',id);
@@ -407,7 +429,7 @@ export const firebaseAdapter = {
       playerA:m.playerA,playerB:m.playerB,deckA:m.deckA,deckB:m.deckB,
       winner:m.winner,note:(m.note||'').trim().slice(0,200),
       isBackfill:before.isBackfill===true||m.isBackfill===true,
-      firstPlayer:m.firstPlayer||deleteField(),
+      firstPlayer:m.firstPlayer||deleteField(),durationMs:m.durationMs??deleteField(),
       playedAt:Timestamp.fromDate(parsePlayedAt(m.playedAt)),
       guestDeck:m.guestDeck?{name:m.guestDeck.name.trim(),color:m.guestDeck.color}:deleteField()
     });
@@ -547,6 +569,7 @@ export const firebaseAdapter = {
       if(![side.a,side.b].includes(payload.winner))throw new Error('勝者必須是本場參賽玩家。');
       const next=recordTournamentWinner(current,round,index,payload.winner,matchRef.id);
       tx.set(matchRef,{playerA:side.a,playerB:side.b,deckA:payload.deckA,deckB:payload.deckB,
+        ...(payload.durationMs!=null?{durationMs:payload.durationMs}:{}),
         winner:payload.winner,...(payload.firstPlayer?{firstPlayer:payload.firstPlayer}:{}),isBackfill:payload.isBackfill===true,note:String(payload.note||'').trim().slice(0,200),playedAt,recordedBy:uid,status:'active',
         tournamentId:id,tournamentRound:round,tournamentMatch:index,tournamentTitle:current.title,
         createdAt:serverTimestamp()});
